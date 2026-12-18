@@ -17,6 +17,8 @@ test_qr_images/
 .ruff_cache/
 # scripts/ is intentionally NOT ignored: the image needs
 # scripts/create_admin.py for "docker compose exec backend ...".
+# Keep curated knowledge-base markdown files despite the blanket *.md ignore.
+!app/ai_services/data/curated/*.md
 .git/
 .gitignore
 Dockerfile

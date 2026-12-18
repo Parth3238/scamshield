@@ -1,0 +1,113 @@
+# Curated security documents for the ScamShield knowledge base.
+# Only documents explicitly listed here are ingested as curated sources.
+# Paths are relative to this manifest directory and must stay inside it.
+# Each document is original ScamShield-written safety guidance; source_url
+# points to the public official reference it is based on.
+
+version: "1"
+
+documents:
+  - document_id: "curated-upi-payment-safety"
+    title: "UPI payment safety guidance"
+    path: "curated/upi_safety.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cybercrime.gov.in/"
+    reference_title: "National Cyber Crime Reporting Portal (India)"
+    version: "2"
+    published_at: "2026-12-18"
+    document_type: "curated_guidance"
+    scam_categories: ["upi_fraud", "phishing"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["upi", "payments", "qr"]
+
+  - document_id: "curated-phishing-links"
+    title: "Recognising phishing links and fake websites"
+    path: "curated/phishing_links.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cybercrime.gov.in/"
+    reference_title: "National Cyber Crime Reporting Portal (India)"
+    version: "2"
+    published_at: "2026-12-18"
+    document_type: "scam_pattern_guide"
+    scam_categories: ["phishing"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["phishing", "url", "website"]
+
+  - document_id: "curated-digital-arrest-scams"
+    title: "Digital arrest and urgent payment scams"
+    path: "curated/digital_arrest_scams.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cybercrime.gov.in/"
+    reference_title: "National Cyber Crime Reporting Portal (India)"
+    version: "2"
+    published_at: "2026-12-18"
+    document_type: "scam_pattern_guide"
+    scam_categories: ["digital_arrest", "fake_kyc"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["digital-arrest", "message", "urgency"]
+
+  - document_id: "curated-fake-kyc-bank"
+    title: "Fake KYC, bank call and remote-access scams"
+    path: "curated/fake_kyc_bank.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cybercrime.gov.in/"
+    reference_title: "National Cyber Crime Reporting Portal (India)"
+    version: "1"
+    published_at: "2026-12-18"
+    document_type: "scam_pattern_guide"
+    scam_categories: ["fake_kyc", "phishing", "upi_fraud"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["kyc", "bank", "otp", "remote-access"]
+
+  - document_id: "curated-lottery-investment"
+    title: "Lottery, prize, job and investment scams"
+    path: "curated/lottery_investment.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cybercrime.gov.in/"
+    reference_title: "National Cyber Crime Reporting Portal (India)"
+    version: "1"
+    published_at: "2026-12-18"
+    document_type: "scam_pattern_guide"
+    scam_categories: ["lottery", "investment", "job"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["lottery", "prize", "investment", "job"]
+
+  - document_id: "curated-url-red-flags"
+    title: "URL red flags: lookalike names, redirects and hidden links"
+    path: "curated/url_red_flags.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cert-in.org.in/"
+    reference_title: "Indian Computer Emergency Response Team (CERT-In)"
+    version: "1"
+    published_at: "2026-12-18"
+    document_type: "official_advisory_summary"
+    scam_categories: ["phishing"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["url", "domain", "homoglyph", "redirect", "shortener", "tls"]
+
+  - document_id: "curated-reporting-recovery"
+    title: "If you think you were scammed: report and recover"
+    path: "curated/reporting_recovery.md"
+    publisher: "ScamShield"
+    source_url: "https://www.cybercrime.gov.in/"
+    reference_title: "National Cyber Crime Reporting Portal (India)"
+    version: "1"
+    published_at: "2026-12-18"
+    document_type: "official_advisory_summary"
+    scam_categories: ["phishing", "upi_fraud", "fake_kyc", "lottery", "digital_arrest", "other"]
+    language: "en"
+    approval_status: "approved"
+    license: "ScamShield original guidance"
+    tags: ["report", "recovery", "helpline", "1930"]

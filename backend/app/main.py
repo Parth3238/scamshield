@@ -3,13 +3,19 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 
+from app.core.env import BACKEND_ENV_FILE, load_backend_env
+
+load_backend_env()
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect
 
 from app.api.routes_auth import router as auth_router
+from app.api.routes_explain import router as explain_router
 from app.api.routes_keys import router as keys_router
+from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_reports import router as reports_router
 from app.api.routes_scan import router as scan_router
 from app.core.database import engine
@@ -32,10 +38,31 @@ from app.rules.loader import load_rules as _load_detection_rules
 _load_detection_rules()
 
 error_logger = logging.getLogger("scamshield.error")
+ai_logger = logging.getLogger("scamshield.ai")
+
+
+def log_ai_configuration_status() -> None:
+    """Log AI readiness without exposing any configured credential."""
+    enabled_flag = (
+        (os.getenv("AI_EXPLAIN_ENABLED") or "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    groq_key_configured = bool((os.getenv("GROQ_API_KEY") or "").strip())
+    ai_logger.info(
+        "AI explanation startup configuration: env_file=%s "
+        "env_file_exists=%s groq_api_key_detected=%s enabled_flag=%s "
+        "provider_ready=%s",
+        str(BACKEND_ENV_FILE),
+        BACKEND_ENV_FILE.is_file(),
+        groq_key_configured,
+        enabled_flag,
+        enabled_flag and groq_key_configured,
+    )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    log_ai_configuration_status()
     # Tables are created by Alembic migrations, not here. Fail fast with a
     # clear hint instead of running against an empty database.
     if "users" not in inspect(engine).get_table_names():
@@ -58,8 +85,10 @@ def create_app(environment: str | None = None) -> FastAPI:
     application = FastAPI(title="ScamShield API", lifespan=lifespan, **docs_kwargs)
     application.include_router(auth_router)
     application.include_router(keys_router)
+    application.include_router(knowledge_router)
     application.include_router(reports_router)
     application.include_router(scan_router)
+    application.include_router(explain_router)
 
     @application.exception_handler(RequestValidationError)
     async def validation_no_input_echo(request: Request, exc: RequestValidationError):

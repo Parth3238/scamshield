@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -11,7 +13,7 @@ from app.api.routes_scan import get_fetch_function
 from app.core.database import get_db
 from app.core.security import hash_password
 from app.main import app
-from app.models.db_models import Campaign, Indicator, Report, User
+from app.models.db_models import Campaign, Indicator, KnowledgeChunk, Report, User
 from app.services.reports import (
     InvalidTargetError,
     is_official_domain,
@@ -382,3 +384,123 @@ def test_report_validation(test_db):
         "/api/reports", json={"scam_type": "not_a_type", "content": "Long enough content here."}
     )
     assert r.status_code == 422
+
+
+def test_approving_report_auto_indexes_approved_report_with_metadata(
+    test_db, admin_client, monkeypatch
+):
+    TestingSession = test_db
+    monkeypatch.setenv("EMBEDDING_BACKEND", "lexical")
+    anon = TestClient(app)
+    submitted = _submit(
+        anon,
+        content=(
+            "This fake KYC link asked for my OTP 482910. "
+            "Email victim@example.com with token=secret123."
+        ),
+        target="https://auto-index-test.xyz/kyc",
+    )
+    assert submitted.status_code == 200
+    report_id = submitted.json()["report_id"]
+
+    db = TestingSession()
+    try:
+        assert db.query(KnowledgeChunk).count() == 0
+    finally:
+        db.close()
+
+    approved = admin_client.post(f"/api/admin/reports/{report_id}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json() == {"report_id": report_id, "status": "approved"}
+
+    db = TestingSession()
+    try:
+        chunks = db.query(KnowledgeChunk).all()
+        assert len(chunks) >= 1
+        for chunk in chunks:
+            assert chunk.source_type == "approved_report"
+            assert chunk.source_id == report_id
+            assert "victim@example.com" not in chunk.content
+            assert "secret123" not in chunk.content
+            assert "482910" not in chunk.content
+        metadata = chunks[0].source_metadata
+        for key in (
+            "source_url",
+            "published_at",
+            "document_type",
+            "scam_categories",
+            "language",
+            "approval_status",
+            "publisher",
+            "reference_title",
+            "license",
+        ):
+            assert key in metadata
+        assert metadata["approval_status"] == "approved"
+        assert metadata["published_at"]
+        assert metadata["document_type"] == "community_report"
+        assert metadata["scam_categories"] == ["phishing"]
+        assert metadata["source_url"] is None
+        assert "user_id" not in metadata and "reporter_key" not in metadata
+    finally:
+        db.close()
+
+    rejected_submit = _submit(
+        anon, target="https://rejected-index-test.xyz/login"
+    )
+    assert rejected_submit.status_code == 200
+    rejected_id = rejected_submit.json()["report_id"]
+    rejected = admin_client.post(f"/api/admin/reports/{rejected_id}/reject")
+    assert rejected.status_code == 200
+    db = TestingSession()
+    try:
+        assert (
+            db.query(KnowledgeChunk)
+            .filter(KnowledgeChunk.source_id == rejected_id)
+            .count()
+            == 0
+        )
+    finally:
+        db.close()
+
+
+def test_approval_survives_auto_index_failure_without_leaking_details(
+    test_db, admin_client, monkeypatch, caplog
+):
+    TestingSession = test_db
+    anon = TestClient(app)
+
+    def fail_index(*args, **kwargs):
+        raise RuntimeError("SECRET INDEX FAILURE DETAILS")
+
+    monkeypatch.setattr(
+        "app.ai_services.ingestion.index_approved_report", fail_index
+    )
+    submitted = _submit(
+        anon, target="https://best-effort-index-test.xyz/login"
+    )
+    assert submitted.status_code == 200
+    report_id = submitted.json()["report_id"]
+
+    with caplog.at_level(logging.WARNING, logger="scamshield.ai"):
+        approved = admin_client.post(f"/api/admin/reports/{report_id}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json() == {"report_id": report_id, "status": "approved"}
+    assert "SECRET" not in approved.text
+    assert "SECRET INDEX FAILURE" not in caplog.text
+    assert "Approved report auto-index failed" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+
+    db = TestingSession()
+    try:
+        report = db.get(Report, report_id)
+        assert report.status == "approved"
+        assert (
+            db.query(Indicator)
+            .filter(Indicator.value == "best-effort-index-test.xyz")
+            .count()
+            == 1
+        )
+        assert db.query(KnowledgeChunk).count() == 0
+    finally:
+        db.close()

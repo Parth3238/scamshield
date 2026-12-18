@@ -2,6 +2,9 @@
 
 import os
 
+# Keep developer dotenv values and credentials out of test processes.
+os.environ["SCAMSHIELD_DISABLE_DOTENV"] = "1"
+
 # The app refuses to start without SECRET_KEY, so tests provide a fixed one.
 # This is only a test secret and is never used in production.
 os.environ.setdefault(
@@ -20,6 +23,7 @@ def _clear_all_limiters():
     tests could hit the new 10/minute anonymous limit.
     """
     from app.api.routes_auth import login_limiter
+    from app.api.routes_explain import explain_limiter
     from app.api.routes_reports import report_limiter
     from app.api.routes_scan import get_age_lookup
     from app.main import app
@@ -27,6 +31,7 @@ def _clear_all_limiters():
 
     os.environ.pop("TRUST_PROXY", None)
     login_limiter.clear()
+    explain_limiter.clear()
     report_limiter.clear()
     clear_throttle()
     reset_throttle_clock()
@@ -38,6 +43,7 @@ def _clear_all_limiters():
     finally:
         os.environ.pop("TRUST_PROXY", None)
         login_limiter.clear()
+        explain_limiter.clear()
         report_limiter.clear()
         clear_throttle()
         reset_throttle_clock()

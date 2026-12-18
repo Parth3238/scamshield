@@ -37,7 +37,12 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?POSTGRES_USER is not set. Copy .env.example to .env and fill it.}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is not set. Copy .env.example to .env and fill it.}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB is not set. Copy .env.example to .env and fill it.}
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is not set. Copy .env.example to .env and fill it.}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is not set. Copy .env.example to .env and fill it.}@redis:6379/0
+      AI_EXPLAIN_ENABLED: ${AI_EXPLAIN_ENABLED:-false}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+      GROQ_TIMEOUT_SECONDS: ${GROQ_TIMEOUT_SECONDS:-20}
       RUN_MIGRATIONS: "true"
+      RUN_KNOWLEDGE_REINDEX: ${RUN_KNOWLEDGE_REINDEX:-true}
       ENVIRONMENT: production
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
     volumes: [] # no bind mounts: code comes from the image

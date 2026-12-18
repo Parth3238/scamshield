@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func
@@ -43,6 +44,7 @@ from app.services.reports import (
 from app.services.upi_analyzer import mask_upi
 
 router = APIRouter()
+ai_logger = logging.getLogger("scamshield.ai")
 
 REPORT_THANKS_MSG = (
     "Thanks! Your report will be reviewed before it appears publicly."
@@ -314,6 +316,22 @@ def approve_report(
     except Exception:
         db.rollback()
         raise
+
+    # Best-effort: an approved report should become retrievable even if the
+    # indexing step fails; approval itself is already committed.
+    try:
+        from app.ai_services.ingestion import index_approved_report
+
+        index_approved_report(db, report)
+    except Exception as exc:
+        ai_logger.warning(
+            "Approved report auto-index failed (error_type=%s)",
+            type(exc).__name__,
+        )
+        try:
+            db.rollback()
+        except Exception:  # nosec B110 - rollback must not break the response
+            pass
     return ReviewOut(report_id=report.id, status="approved")
 
 

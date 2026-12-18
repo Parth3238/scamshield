@@ -49,6 +49,19 @@ sequenceDiagram
     F-->>B: verdict + findings + notes + rate-limit headers
 ```
 
+## Optional AI explanation
+
+`POST /api/scan/{id}/explain` runs only when `AI_EXPLAIN_ENABLED=true` and the
+backend has `GROQ_API_KEY`. The existing embedding model, vector store,
+chunking, and deterministic retrieval select relevant evidence. The backend
+sends the stored scan result, findings, retrieved text, and sanitized source
+metadata to GroqCloud through the official Python SDK using `GROQ_MODEL`.
+The request offers no tools and asks for a JSON response, which is validated
+against the existing Pydantic explanation schema. Source references and the
+original score and verdict are assembled by the backend, so generated text
+cannot modify scoring or invent citations. Without the API key, the endpoint
+reports that AI explanations are disabled.
+
 ## Database (ER)
 
 ```mermaid

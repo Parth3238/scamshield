@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from urllib.parse import urlparse
+import unicodedata
+from urllib.parse import parse_qsl, urlparse
 
 from app.models.finding import Finding
 from app.rules.brands import BRAND_OFFICIAL_DOMAINS
 from app.rules.keywords import SCAM_KEYWORDS
+from app.rules.loader import load_rules
 from app.rules.tlds import SUSPICIOUS_TLDS
 from app.services.text_utils import levenshtein
 
@@ -246,6 +248,505 @@ def check_redirect_cross_domain(fetch_result, original_url: str) -> Finding | No
     return None
 
 
+_HIDDEN_CHARACTERS = frozenset(
+    "\u00ad\u180e\u200b\u200c\u200d\u200e\u200f\u2024"
+    "\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064"
+    "\u2066\u2067\u2068\u2069\ufeff"
+)
+
+_CONFUSABLES = {
+    "\u0430": "a",  # Cyrillic a
+    "\u0435": "e",
+    "\u043e": "o",
+    "\u0440": "p",
+    "\u0441": "c",
+    "\u0443": "y",
+    "\u0445": "x",
+    "\u0456": "i",
+    "\u0458": "j",
+    "\u0455": "s",
+    "\u0501": "d",
+    "\u04bb": "h",
+    "\u04cf": "l",
+    "\u051b": "q",
+    "\u051d": "w",
+    "\u03b1": "a",  # Greek alpha
+    "\u03b5": "e",
+    "\u03b9": "i",
+    "\u03ba": "k",
+    "\u03bf": "o",
+    "\u03c1": "p",
+    "\u03c4": "t",
+    "\u03c5": "u",
+    "\u03c7": "x",
+    "\u03bd": "v",
+}
+
+_LURE_WORDS = frozenset(
+    {
+        "account",
+        "auth",
+        "bank",
+        "banking",
+        "billing",
+        "care",
+        "claim",
+        "customer",
+        "gift",
+        "helpdesk",
+        "invoice",
+        "kyc",
+        "login",
+        "netbanking",
+        "offer",
+        "official",
+        "pay",
+        "payment",
+        "portal",
+        "prize",
+        "recovery",
+        "refund",
+        "reward",
+        "secure",
+        "security",
+        "service",
+        "services",
+        "signin",
+        "support",
+        "unblock",
+        "unlock",
+        "update",
+        "upi",
+        "validate",
+        "verification",
+        "verify",
+        "wallet",
+        "webscr",
+    }
+)
+
+_SENSITIVE_QUERY_PARAMS = frozenset(
+    {
+        "access_token",
+        "accesskey",
+        "account",
+        "apikey",
+        "api_key",
+        "auth",
+        "authorization",
+        "bank",
+        "beneficiary",
+        "card",
+        "card_number",
+        "cardnumber",
+        "credential",
+        "credentials",
+        "cvv",
+        "kyc",
+        "login",
+        "otp",
+        "passwd",
+        "password",
+        "payment",
+        "pin",
+        "pwd",
+        "secret",
+        "session",
+        "session_id",
+        "sessionid",
+        "signin",
+        "token",
+        "upi",
+        "verify",
+        "wallet",
+    }
+)
+
+_REDIRECT_PARAM_NAMES = frozenset(
+    {
+        "callback",
+        "callback_url",
+        "continue",
+        "dest",
+        "destination",
+        "forward",
+        "goto",
+        "link",
+        "next",
+        "next_url",
+        "out",
+        "redirect",
+        "redirect_uri",
+        "redirect_url",
+        "redirecturl",
+        "return",
+        "return_to",
+        "return_url",
+        "returnurl",
+        "target",
+        "uri",
+        "url",
+    }
+)
+
+_ENCODED_DANGEROUS_RE = re.compile(
+    r"%0[0-9a-f]|%1[0-9a-f]|%7f|%2f|%5c|%2e|%3f|%23|%26|%3d|%40|%3a|%25[0-9a-f]{2}",
+    re.IGNORECASE,
+)
+_ENCODED_U_RE = re.compile(r"%u[0-9a-f]{4}", re.IGNORECASE)
+_ENCODED_ANY_RE = re.compile(r"%[0-9a-f]{2}", re.IGNORECASE)
+_NUMERIC_IP_HOST_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$", re.IGNORECASE
+)
+
+
+def _is_ip_host(host: str) -> bool:
+    h = (host or "").strip().rstrip(".")
+    if not h:
+        return False
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _looks_like_ip_host(host: str) -> bool:
+    h = (host or "").strip().rstrip(".")
+    if _is_ip_host(h):
+        return True
+    return bool(h and _NUMERIC_IP_HOST_RE.fullmatch(h))
+
+
+def _official_registered_domains() -> set[str]:
+    return {
+        domain.lower()
+        for domains in BRAND_OFFICIAL_DOMAINS.values()
+        for domain in domains
+    }
+
+
+def _registered_sld(registered: str) -> str:
+    reg = (registered or "").strip().lower().rstrip(".")
+    labels = [p for p in reg.split(".") if p]
+    if len(labels) >= 3 and ".".join(labels[-2:]) in TWO_PART_SUFFIXES:
+        return labels[-3]
+    if len(labels) >= 2:
+        return labels[-2]
+    return labels[0] if labels else ""
+
+
+def _query_pairs(parsed) -> list[tuple[str, str]]:
+    try:
+        return parse_qsl(parsed.query or "", keep_blank_values=True)
+    except Exception:
+        return []
+
+
+def _external_redirect_target(value: str, current_host: str) -> str | None:
+    raw = (value or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    if raw.startswith("//"):
+        candidate = "https:" + raw
+    elif "://" in raw:
+        candidate = raw
+    else:
+        if raw.startswith(("/", ".", "?")):
+            return None
+        candidate = "https://" + raw
+    try:
+        parsed = urlparse(candidate)
+    except Exception:
+        return None
+    if (parsed.scheme or "").lower() not in {"http", "https"}:
+        return None
+    target_host = (parsed.hostname or "").lower().rstrip(".")
+    current = (current_host or "").lower().rstrip(".")
+    if not target_host or not current:
+        return None
+    target_reg = get_registered_domain(target_host)
+    current_reg = get_registered_domain(current)
+    if target_reg and current_reg and target_reg != current_reg:
+        return target_host
+    return None
+
+
+def check_hidden_unicode_characters(url: str) -> Finding | None:
+    for ch in url or "":
+        if ch in _HIDDEN_CHARACTERS:
+            return Finding(
+                "HIDDEN_UNICODE_CHARACTER",
+                20,
+                "This link contains invisible Unicode characters, which can be used to hide or disguise parts of the address.",
+            )
+        try:
+            if unicodedata.category(ch) == "Cf":
+                return Finding(
+                    "HIDDEN_UNICODE_CHARACTER",
+                    20,
+                    "This link contains invisible Unicode characters, which can be used to hide or disguise parts of the address.",
+                )
+        except TypeError:
+            continue
+    return None
+
+
+def _unicode_script(ch: str) -> str | None:
+    if not ch.isalpha():
+        return None
+    if ord(ch) < 128:
+        return "LATIN"
+    normalized = unicodedata.normalize("NFKC", ch)
+    if normalized and normalized.isascii() and normalized.isalpha():
+        return "LATIN"
+    try:
+        name = unicodedata.name(ch)
+    except ValueError:
+        return None
+    first = name.split(" ", 1)[0]
+    if first == "LATIN":
+        return "LATIN"
+    return first
+
+
+def check_mixed_script_domain(host: str) -> Finding | None:
+    raw = (host or "").strip()
+    if not raw or raw.isascii():
+        return None
+    scripts = {script for ch in raw if (script := _unicode_script(ch))}
+    if len(scripts) < 2:
+        return None
+    if "LATIN" in scripts or scripts & {"CYRILLIC", "GREEK", "ARMENIAN"}:
+        return Finding(
+            "MIXED_SCRIPT_DOMAIN",
+            25,
+            "This website name mixes letters from different alphabets, which scammers use to imitate a real name.",
+        )
+    return None
+
+
+def _confusable_ascii(text: str) -> str:
+    out: list[str] = []
+    for ch in unicodedata.normalize("NFKC", text or "").lower():
+        out.append(_CONFUSABLES.get(ch, ch))
+    return "".join(out)
+
+
+def check_homoglyph_domain(host: str) -> Finding | None:
+    raw = (host or "").strip().lower().rstrip(".")
+    if not raw or raw.isascii() or "xn--" in raw or _is_ip_host(raw):
+        return None
+    normalized = unicodedata.normalize("NFKC", raw).lower().rstrip(".")
+    mapped = _confusable_ascii(raw).strip(".")
+    candidates = {candidate for candidate in (normalized, mapped) if candidate}
+    if not candidates:
+        return None
+
+    raw_registered = get_registered_domain(raw)
+    official_registered = {
+        domain.lower(): get_registered_domain(domain.lower())
+        for domain in _official_registered_domains()
+    }
+    for candidate in candidates:
+        candidate_registered = get_registered_domain(candidate)
+        if not candidate_registered or candidate_registered == raw_registered:
+            if candidate != raw:
+                continue
+        candidate_tokens = _tokens(candidate)
+        for brand, official_list in BRAND_OFFICIAL_DOMAINS.items():
+            brand_l = brand.lower()
+            if len(brand_l) >= 4 and brand_l in candidate_tokens:
+                if candidate_registered not in _official_registered_domains():
+                    return Finding(
+                        "HOMOGLYPH_DOMAIN",
+                        30,
+                        f"This website name uses look-alike characters to imitate {brand}. Open the official app or type the address yourself.",
+                    )
+            for official in official_list:
+                off = official.lower()
+                off_registered = official_registered.get(off) or get_registered_domain(off)
+                if candidate_registered == off or candidate_registered == off_registered:
+                    return Finding(
+                        "HOMOGLYPH_DOMAIN",
+                        30,
+                        f"This website name uses look-alike characters to imitate {brand}. Open the official app or type the address yourself.",
+                    )
+                off_sld = off.split(".")[0]
+                if len(off_sld) >= 4 and 1 <= levenshtein(candidate_registered, off_registered or off) <= 2:
+                    return Finding(
+                        "HOMOGLYPH_DOMAIN",
+                        30,
+                        f"This website name uses look-alike characters to imitate {brand}. Open the official app or type the address yourself.",
+                    )
+    return None
+
+
+def check_url_shortener(host: str, registered: str) -> Finding | None:
+    shorteners = {d.lower() for d in load_rules().shortener_domains}
+    h = (host or "").lower().rstrip(".")
+    reg = (registered or "").lower().rstrip(".")
+    if h in shorteners or reg in shorteners:
+        return Finding(
+            "URL_SHORTENER",
+            15,
+            "This link uses a link-shortening service, which hides the final website address. Open it only if you trust the sender.",
+        )
+    return None
+
+
+def check_suspicious_query_param(parsed) -> Finding | None:
+    for key, _value in _query_pairs(parsed):
+        if (key or "").strip().lower() in _SENSITIVE_QUERY_PARAMS:
+            return Finding(
+                "SUSPICIOUS_QUERY_PARAM",
+                10,
+                "This link has a sensitive-looking value in its address, which scammers use to carry tokens, login details or payment data.",
+            )
+    return None
+
+
+def check_external_redirect_param(parsed, host: str) -> Finding | None:
+    for key, value in _query_pairs(parsed):
+        if (key or "").strip().lower() not in _REDIRECT_PARAM_NAMES:
+            continue
+        if _external_redirect_target(value, host) is not None:
+            return Finding(
+                "EXTERNAL_REDIRECT_PARAM",
+                15,
+                "This link contains another website address in its parameters, so it may send you to a different site than it shows.",
+            )
+    return None
+
+
+def check_lure_word_in_subdomain(host: str, registered: str) -> Finding | None:
+    h = (host or "").lower().rstrip(".")
+    reg = (registered or "").lower().rstrip(".")
+    if not h or not reg or h == reg or not h.endswith("." + reg):
+        return None
+    if _is_ip_host(h) or _is_ip_host(reg):
+        return None
+    if reg in _official_registered_domains():
+        return None
+    sub = h[: -len(reg) - 1]
+    if _tokens(sub) & _LURE_WORDS:
+        return Finding(
+            "LURE_WORD_IN_SUBDOMAIN",
+            15,
+            "This link puts words like login or secure in front of the real domain to make it look official.",
+        )
+    return None
+
+
+def check_hyphenated_domain(registered: str) -> Finding | None:
+    reg = (registered or "").lower().rstrip(".")
+    if not reg or reg.startswith("xn--") or _is_ip_host(reg):
+        return None
+    if "xn--" in reg:
+        return None
+    if reg in _official_registered_domains():
+        return None
+    sld = _registered_sld(reg)
+    if "-" not in sld:
+        return None
+    if _tokens(sld) & {brand.lower() for brand in BRAND_OFFICIAL_DOMAINS}:
+        return None
+    return Finding(
+        "HYPHENATED_DOMAIN",
+        10,
+        "This website name uses hyphens to join several words, a common trick in fake login pages.",
+    )
+
+
+def check_url_encoding_obfuscation(url: str, host: str) -> Finding | None:
+    raw = url or ""
+    if "%" not in raw:
+        return None
+    if "%" in (host or ""):
+        return _encoding_finding()
+    if _ENCODED_U_RE.search(raw) or _ENCODED_DANGEROUS_RE.search(raw):
+        return _encoding_finding()
+    escapes = [m.group(0).lower() for m in _ENCODED_ANY_RE.finditer(raw)]
+    if len([e for e in escapes if e != "%20"]) >= 4:
+        return _encoding_finding()
+    return None
+
+
+def _encoding_finding() -> Finding:
+    return Finding(
+        "URL_ENCODING_OBFUSCATION",
+        15,
+        "This link hides parts of its address using encoded characters, which scammers use to disguise where it goes.",
+    )
+
+
+def _safe_chain(fetch_result) -> list[str]:
+    return [u.strip() for u in _chain_list(fetch_result) if isinstance(u, str) and u.strip()]
+
+
+def check_redirect_to_insecure_http(fetch_result) -> Finding | None:
+    chain = _safe_chain(fetch_result)
+    for previous, current in zip(chain, chain[1:]):
+        try:
+            prev_scheme = (urlparse(previous).scheme or "").lower()
+            curr_scheme = (urlparse(current).scheme or "").lower()
+        except Exception:
+            continue
+        if prev_scheme == "https" and curr_scheme == "http":
+            return Finding(
+                "REDIRECT_TO_INSECURE_HTTP",
+                15,
+                "This link starts on a secure page and then redirects to an unencrypted http page.",
+            )
+    return None
+
+
+def check_redirect_to_ip_address(fetch_result) -> Finding | None:
+    for hop in _safe_chain(fetch_result)[1:]:
+        try:
+            target_host = (urlparse(hop).hostname or "").strip()
+        except Exception:
+            continue
+        if _looks_like_ip_host(target_host):
+            return Finding(
+                "REDIRECT_TO_IP_ADDRESS",
+                25,
+                "This link redirects to a bare number address instead of a normal website name, which is suspicious.",
+            )
+    return None
+
+
+def check_shortener_in_redirect_chain(fetch_result) -> Finding | None:
+    shorteners = {d.lower() for d in load_rules().shortener_domains}
+    for hop in _safe_chain(fetch_result)[1:]:
+        try:
+            target_host = (urlparse(hop).hostname or "").lower().rstrip(".")
+        except Exception:
+            continue
+        target_reg = get_registered_domain(target_host)
+        if target_host in shorteners or target_reg in shorteners:
+            return Finding(
+                "SHORTENER_IN_REDIRECT_CHAIN",
+                15,
+                "This link redirects through a link-shortening service, which hides part of where it goes.",
+            )
+    return None
+
+
+def check_redirect_loop(fetch_result) -> Finding | None:
+    seen: set[str] = set()
+    for hop in _safe_chain(fetch_result):
+        key = hop.split("#", 1)[0].strip().lower()
+        if key in seen:
+            return Finding(
+                "REDIRECT_LOOP",
+                15,
+                "This link keeps redirecting back to the same page, which can be used to confuse or trap you.",
+            )
+        seen.add(key)
+    return None
+
+
 def check_known_bad_domain(registered: str, db=None) -> Finding | None:
     """Flag registered domains the community has reported. Needs a db session."""
     if db is None or not registered:
@@ -288,9 +789,22 @@ def analyze_url(url: str, fetch_result=None, db=None, age_days: int | None = Non
         check_brand_in_subdomain(host, path_query, registered),
         check_lookalike(registered),
         check_scam_keywords(url),
+        check_hidden_unicode_characters(url),
+        check_mixed_script_domain(host),
+        check_homoglyph_domain(host),
+        check_url_shortener(host, registered),
+        check_suspicious_query_param(parsed),
+        check_external_redirect_param(parsed, host),
+        check_lure_word_in_subdomain(host, registered),
+        check_hyphenated_domain(registered),
+        check_url_encoding_obfuscation(url, host),
         check_domain_age(age_days),
         check_redirect_chain_long(fetch_result),
         check_redirect_cross_domain(fetch_result, url),
+        check_redirect_to_insecure_http(fetch_result),
+        check_redirect_to_ip_address(fetch_result),
+        check_shortener_in_redirect_chain(fetch_result),
+        check_redirect_loop(fetch_result),
         check_known_bad_domain(registered, db),
     ):
         if f is not None:

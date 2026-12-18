@@ -25,6 +25,7 @@ if (-not (Test-Path $VenvPython)) {
 Push-Location $Backend
 try {
     & $VenvPython -m alembic upgrade head
+    & $VenvPython scripts\reindex_knowledge.py --curated-only
 } finally {
     Pop-Location
 }

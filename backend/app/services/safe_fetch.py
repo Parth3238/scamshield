@@ -7,8 +7,10 @@ allowed.
 
 from __future__ import annotations
 
+import datetime
 import ipaddress
 import socket
+import ssl
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -63,6 +65,11 @@ class FetchResult:
     redirect_chain: list[str] = field(default_factory=list)
     body: str = ""
     elapsed_seconds: float = 0.0
+    # Only set when a real TLS peer certificate was observed on the final
+    # https response. None means no certificate check information is available.
+    tls_verified: bool | None = None
+    tls_expires_at: str | None = None
+    tls_issuer: str | None = None
 
 
 def _parse_int_part(part: str) -> int | None:
@@ -279,6 +286,87 @@ def _wire_request(parsed, pinned_ip: str | None):
     return wire_url, headers, extensions
 
 
+def _format_cert_issuer(issuer) -> str | None:
+    values: list[tuple[str, str]] = []
+    if isinstance(issuer, (list, tuple)):
+        for rdn in issuer:
+            if not isinstance(rdn, (list, tuple)):
+                continue
+            for item in rdn:
+                if isinstance(item, (list, tuple)) and len(item) == 2:
+                    key, value = item
+                    if isinstance(key, str) and isinstance(value, str) and value:
+                        values.append((key, value))
+    if not values:
+        return None
+    priority = ("commonName", "organizationName", "organizationalUnitName")
+    for wanted in priority:
+        for key, value in values:
+            if key == wanted:
+                return value[:160]
+    return values[0][1][:160]
+
+
+def _extract_tls_details(
+    response: httpx.Response, final_url: str
+) -> tuple[bool | None, str | None, str | None]:
+    """Best-effort peer certificate details from a real HTTPS connection.
+
+    Returns (None, None, None) when no real TLS stream/certificate is exposed
+    (for example with httpx.MockTransport in tests). Verification itself is
+    always performed by httpx; this only reports details it observed.
+    """
+    try:
+        parsed = urlparse(final_url)
+        if (parsed.scheme or "").lower() != "https":
+            return None, None, None
+        extensions = getattr(response, "extensions", None) or {}
+        stream = extensions.get("network_stream")
+        if stream is None:
+            return None, None, None
+        get_extra_info = getattr(stream, "get_extra_info", None)
+        if not callable(get_extra_info):
+            return None, None, None
+        ssl_obj = None
+        for key in ("ssl_object", "ssl-object"):
+            try:
+                ssl_obj = get_extra_info(key)
+            except Exception:
+                ssl_obj = None
+            if ssl_obj is not None:
+                break
+        if ssl_obj is None:
+            return None, None, None
+        cert = None
+        if isinstance(ssl_obj, dict):
+            cert = ssl_obj
+        else:
+            getpeercert = getattr(ssl_obj, "getpeercert", None)
+            if not callable(getpeercert):
+                return None, None, None
+            try:
+                cert = getpeercert()
+            except Exception:
+                cert = None
+        if not isinstance(cert, dict) or not cert:
+            return None, None, None
+
+        expires_at: str | None = None
+        not_after = cert.get("notAfter")
+        if isinstance(not_after, str) and not_after:
+            try:
+                timestamp = ssl.cert_time_to_seconds(not_after)
+                expires_at = datetime.datetime.fromtimestamp(
+                    timestamp, datetime.timezone.utc
+                ).date().isoformat()
+            except Exception:
+                expires_at = not_after[:64]
+        issuer = _format_cert_issuer(cert.get("issuer"))
+        return True, expires_at, issuer
+    except Exception:
+        return None, None, None
+
+
 def safe_fetch(
     url: str,
     *,
@@ -306,9 +394,6 @@ def safe_fetch(
             redirect_chain.append(current_url)
             # Literals are already pinned; hostnames try each validated IP
             # from this single resolution, never resolving again.
-            candidates: list[str | None] = list(pinned_ips) if pinned_ips else [None]
-            connect_error: httpx.ConnectError | None = None
-
             candidates: list[str | None] = list(pinned_ips) if pinned_ips else [None]
             connect_error: httpx.ConnectError | None = None
             followed_redirect = False
@@ -357,12 +442,18 @@ def safe_fetch(
                                 chunks.append(chunk)
                             body = b"".join(chunks).decode("utf-8", errors="replace")
                             elapsed = time.monotonic() - start
+                            tls_verified, tls_expires_at, tls_issuer = (
+                                _extract_tls_details(response, current_url)
+                            )
                             return FetchResult(
                                 final_url=current_url,
                                 status_code=status,
                                 redirect_chain=list(redirect_chain),
                                 body=body,
                                 elapsed_seconds=elapsed,
+                                tls_verified=tls_verified,
+                                tls_expires_at=tls_expires_at,
+                                tls_issuer=tls_issuer,
                             )
                     except httpx.ConnectError as exc:
                         # Try the next already-validated IP from the same

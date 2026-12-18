@@ -52,6 +52,8 @@ What each flag means:
 - `-d` runs in the background.
 - `-p 8000:8000` publishes container port 8000 on the host.
 - `RUN_MIGRATIONS=true` runs `alembic upgrade head` once at startup.
+- `RUN_KNOWLEDGE_REINDEX=true` idempotently indexes the built-in curated
+  knowledge documents (Docker Compose enables this by default).
 - `ENVIRONMENT=production` disables `/docs`, `/redoc`, `/openapi.json`.
 - `DATABASE_URL=sqlite:////data/scamshield.db` keeps the DB in the volume.
 - `-v scamshield-data:/data` mounts the named volume at `/data`.

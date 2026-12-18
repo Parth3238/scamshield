@@ -61,6 +61,24 @@ SAVE_ERROR_NOTE = "This result could not be saved."
 
 AGE_UNKNOWN_NOTE = "We could not check how old this website is."
 
+
+def _tls_notes(fetch_result: FetchResult) -> list[str]:
+    """Report HTTPS certificate details only when a real peer cert was seen."""
+    verified = getattr(fetch_result, "tls_verified", None)
+    if verified is True:
+        parts = ["The website's HTTPS certificate was checked and verified."]
+        expires = getattr(fetch_result, "tls_expires_at", None)
+        if isinstance(expires, str) and expires.strip():
+            parts.append(f"It expires on {expires.strip()[:64]}.")
+        issuer = getattr(fetch_result, "tls_issuer", None)
+        if isinstance(issuer, str) and issuer.strip():
+            parts.append(f"Issuer: {issuer.strip()[:160]}.")
+        return [" ".join(parts)]
+    if verified is False:
+        return ["The website's HTTPS certificate could not be verified."]
+    return []
+
+
 # At most this many RDAP lookups per scan, so one message cannot fan out.
 MAX_AGE_LOOKUPS_PER_SCAN = 2
 
@@ -195,6 +213,7 @@ async def scan(
                 redirect_chain = list(fetch_result.redirect_chain)
             else:
                 redirect_chain = [url]
+            notes.extend(_tls_notes(fetch_result))
         except Exception:
             # Never leak raw exception text or internal details to the client.
             notes.append(FETCH_NOTE)
@@ -325,6 +344,7 @@ async def scan_qr(
                 redirect_chain = list(fetch_result.redirect_chain)
             else:
                 redirect_chain = [url]
+            notes.extend(_tls_notes(fetch_result))
         except Exception:
             notes.append(FETCH_NOTE)
             findings = first_findings

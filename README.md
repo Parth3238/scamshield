@@ -25,6 +25,7 @@ certification of anything.
 - **Developer API keys** (`POST/GET/DELETE /api/keys`, per-key usage) with per-minute/daily sliding-window limits and `X-API-Key` auth on scan/report endpoints.
 - **Domain-age check** via RDAP (`rdap.org`), cached 7 days (failures 1 hour), max 2 lookups per scan.
 - **Accounts with secure auth**: argon2 passwords, JWT in an httpOnly SameSite=Lax cookie, generic login errors, login rate limiting.
+- **Optional AI explanations**: backend-only GroqCloud generation grounded in retrieved knowledge and the saved scan; AI never sets or changes the score or verdict.
 - **Hardened HTTP layer**: security headers, allow-list CORS (default empty — the frontend proxies `/api`), 6 MB / 20 KB body limits, production docs switch-off, generic 500s with error IDs, JSON request logs with secret scrubbing.
 - **Next.js frontend** (App Router): checker, history, report form, trending + search, API-keys dashboard with one-time key display, admin page, mobile-friendly and keyboard-accessible.
 
@@ -67,11 +68,33 @@ Prereqs: Python 3.12 (python.org, tick **Add python.exe to PATH**), Node.js 20+.
 ```powershell
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 $env:SECRET_KEY = "a-random-string-at-least-32-characters-long"
 .venv\Scripts\python.exe -m alembic upgrade head
-.venv\Scripts\python.exe -m uvicorn app.main:app --reload
+.venv\Scripts\python.exe scripts\reindex_knowledge.py --curated-only
+.venv\Scripts\python.exe -m uvicorn app.main:app --reload --env-file .env
 ```
 Shortcuts live in `backend/scripts/`: `setup_dev.ps1`, `run_backend.ps1`, `test.ps1`, `migrate.ps1`.
+
+The knowledge base must be indexed before AI explanations can cite retrieved
+guidance. Run `python scripts/reindex_knowledge.py` (or `--curated-only`) after
+migrations; `setup_dev.ps1` and Docker Compose do this automatically. Use the
+admin endpoints `GET /api/admin/knowledge/status` and
+`POST /api/admin/knowledge/reindex` to inspect or refresh it later. The
+reindex is idempotent; it indexes only curated documents and currently
+approved community reports. Curated documents use an optional local
+`sentence-transformers` model when installed, and otherwise the built-in
+deterministic lexical embedder (no download).
+
+AI explanations are optional and remain disabled unless both
+`AI_EXPLAIN_ENABLED=true` and `GROQ_API_KEY` are set in `backend/.env`.
+`GROQ_MODEL` selects the GroqCloud model (the example uses
+`openai/gpt-oss-20b`) and `GROQ_TIMEOUT_SECONDS` optionally sets the request
+timeout (20 seconds by default, maximum 120). The backend launcher loads
+`backend/.env` when present; a root `.env` is not loaded by the local backend
+launcher. For Docker Compose, set these values in the root `.env`, which
+Compose uses to pass them to the backend container. Never put the API key in
+`frontend/.env` or browser code.
 
 **Frontend** (from the `frontend/` folder):
 ```powershell

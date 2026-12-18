@@ -8,6 +8,10 @@ from collections.abc import Generator
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from app.core.env import load_backend_env
+
+load_backend_env()
+
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./scamshield.db")
 
 _connect_args: dict = {}

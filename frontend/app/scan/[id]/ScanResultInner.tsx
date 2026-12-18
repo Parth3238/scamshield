@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
+import AIExplainPanel from "@/components/AIExplainPanel";
 import FindingsList from "@/components/FindingsList";
 import VerdictCard from "@/components/VerdictCard";
 import { ApiError, getScan, type ScanResponse } from "@/lib/api";
@@ -107,6 +108,8 @@ export default function ScanResultInner() {
           </ol>
         </section>
       )}
+
+      <AIExplainPanel key={scan.scan_id} scanId={scan.scan_id} />
 
       <p className="safety-line">
         A scan only checks signs of risk. It cannot prove something is safe.

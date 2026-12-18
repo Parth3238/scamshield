@@ -1,0 +1,6 @@
+# Optional runtime dependency for real local embeddings (knowledge-base
+# ingestion and semantic retrieval for scan explanations). Not listed in
+# requirements.txt because the web app does not load a model at startup and
+# tests inject fake embeddings. Model loading is lazy; install this only on
+# hosts/containers that run reindexing or semantic retrieval.
+sentence-transformers>=3.0

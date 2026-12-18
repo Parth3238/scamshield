@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import os
 
+from app.core.env import load_backend_env
+
+load_backend_env()
+
 
 def _get_secret_key() -> str:
     value = os.getenv("SECRET_KEY", "")

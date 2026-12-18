@@ -29,6 +29,123 @@ export interface ScanResponse {
   notes: string[];
 }
 
+// Matches backend SourceReferenceOut in ScanExplanationOut.
+export type SourceReferenceType =
+  | "community_indicator"
+  | "campaign"
+  | "curated_document"
+  | "approved_report";
+
+export interface SourceReference {
+  reference_id: string;
+  source_type: SourceReferenceType;
+  source_id: string;
+  title: string;
+  detail: string;
+  source_url: string | null;
+  publisher?: string | null;
+  published_at?: string | null;
+  document_type?: string | null;
+  scam_categories?: string[];
+  language?: string | null;
+  approval_status?: string | null;
+  reference_title?: string | null;
+  license?: string | null;
+}
+
+// Matches backend EvidenceCardOut.
+export interface EvidenceCard extends SourceReference {
+  excerpt?: string | null;
+}
+
+// Matches backend TechnicalIndicatorOut.
+export interface TechnicalIndicator {
+  rule_code: string;
+  severity: number;
+  explanation: string;
+}
+
+// Matches backend VerifiedPatternOut.
+export interface VerifiedPattern {
+  reference_id: string;
+  pattern_type: "campaign" | "community_indicator";
+  title: string;
+  detail: string;
+  scam_type?: string | null;
+  report_count?: number | null;
+}
+
+export type EvidenceBasis =
+  | "scan_and_knowledge"
+  | "knowledge_only"
+  | "scan_only"
+  | "none";
+
+export interface EvidenceConfidence {
+  level: "low" | "medium" | "high";
+  score: number;
+  basis: EvidenceBasis;
+  signals: string[];
+  limitations: string[];
+}
+
+export interface RetrievalSummary {
+  basis: EvidenceBasis;
+  mode: string;
+  reason: string;
+  visible_chunks: number;
+  candidate_chunks: number;
+  selected_chunks: number;
+  selected_documents?: number;
+  selected_scores?: number[];
+  source_count: number;
+  exact_indicator_matches: number;
+  campaign_matches: number;
+  top_score: number;
+  embedder_model: string | null;
+  embedding_error: string | null;
+  retrieval_error: string | null;
+}
+
+// Matches backend ScanExplanationOut. The score/verdict echo the stored scan
+// and are never recalculated by the AI endpoint.
+export interface ScanExplanation {
+  scan_id: string;
+  risk_score: number;
+  verdict: string;
+  language?: string;
+  executive_summary?: string;
+  simple_explanation: string;
+  why_findings_matter: string[];
+  potential_risks?: string[];
+  similar_scam_patterns: string[];
+  recommended_actions: string[];
+  technical_indicators?: TechnicalIndicator[];
+  evidence?: EvidenceCard[];
+  verified_similar_patterns?: VerifiedPattern[];
+  evidence_confidence?: EvidenceConfidence;
+  retrieval_summary?: RetrievalSummary;
+  source_references: SourceReference[];
+  uncertainty_statement: string | null;
+}
+
+// Languages supported by the backend explanation endpoint.
+export const EXPLANATION_LANGUAGES: { code: string; label: string }[] = [
+  { code: "en", label: "English" },
+  { code: "hi", label: "हिन्दी (Hindi)" },
+  { code: "mr", label: "मराठी (Marathi)" },
+  { code: "ta", label: "தமிழ் (Tamil)" },
+  { code: "te", label: "తెలుగు (Telugu)" },
+  { code: "bn", label: "বাংলা (Bengali)" },
+  { code: "gu", label: "ગુજરાતી (Gujarati)" },
+  { code: "kn", label: "ಕನ್ನಡ (Kannada)" },
+  { code: "ml", label: "മലയാളം (Malayalam)" },
+  { code: "pa", label: "ਪੰਜਾਬੀ (Punjabi)" },
+];
+
+export const AI_UNAVAILABLE_MESSAGE =
+  "AI explanation is not available right now. Please try again later.";
+
 // Matches backend UserOut.
 export interface AuthUser {
   id: string;
@@ -125,6 +242,42 @@ export function postScan(req: ScanRequest): Promise<ScanResponse> {
 
 export function getScan(id: string): Promise<ScanResponse> {
   return apiFetch<ScanResponse>(`/api/scan/${encodeURIComponent(id)}`);
+}
+
+// POST /api/scan/{id}/explain. Optional and only called after a user click;
+// never sends model/provider settings from the browser (the backend owns all
+// AI configuration and credentials).
+export async function explainScan(
+  scanId: string,
+  language = "en"
+): Promise<ScanExplanation> {
+  const normalizedLanguage = (language || "").trim().toLowerCase() || "en";
+  const query =
+    normalizedLanguage === "en"
+      ? ""
+      : `?language=${encodeURIComponent(normalizedLanguage)}`;
+  try {
+    return await apiFetch<ScanExplanation>(
+      `/api/scan/${encodeURIComponent(scanId)}/explain${query}`,
+      { method: "POST" }
+    );
+  } catch (e) {
+    if (e instanceof ApiError) {
+      if (e.status === 503) {
+        throw new ApiError(e.status, AI_UNAVAILABLE_MESSAGE);
+      }
+      if (e.status === 429) {
+        throw new ApiError(
+          e.status,
+          e.message.replace(
+            /^Too many checks\./,
+            "Too many AI explanation requests."
+          )
+        );
+      }
+    }
+    throw e;
+  }
 }
 
 export function getHistory(
