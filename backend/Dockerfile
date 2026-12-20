@@ -64,5 +64,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"
 
 ENTRYPOINT ["./docker-entrypoint.sh"]
-# No --reload in containers.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# No --reload in containers. --no-proxy-headers keeps request.client.host as
+# the real TCP peer; app/core/client_ip.py trusts X-Forwarded-For only from
+# explicitly configured proxy sources.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

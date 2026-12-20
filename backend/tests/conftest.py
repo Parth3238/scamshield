@@ -18,19 +18,28 @@ import pytest  # noqa: E402
 def _clear_all_limiters():
     """Reset every in-memory limiter before and after each test.
 
-    Scan/report anonymous limits are global and shared by IP ("testserver"
-    in TestClient), so without this, hits would leak across tests and old
-    tests could hit the new 10/minute anonymous limit.
+    Scan/report anonymous limits are shared by IP ("testclient" in
+    TestClient), so without this, hits would leak across tests and old
+    tests could hit the new 10/minute anonymous limit. Trusted proxy
+    configuration is cleared so tests opt in explicitly.
     """
-    from app.api.routes_auth import login_limiter
+    from app.api.routes_auth import login_limiter, register_limiter
     from app.api.routes_explain import explain_limiter
     from app.api.routes_reports import report_limiter
     from app.api.routes_scan import get_age_lookup
+    from app.core.client_ip import reset_proxy_cache
     from app.main import app
     from app.services.api_throttle import clear_throttle, reset_throttle_clock
 
-    os.environ.pop("TRUST_PROXY", None)
+    for name in (
+        "TRUST_PROXY",
+        "TRUSTED_PROXY_HOSTS",
+        "TRUSTED_PROXY_CIDRS",
+    ):
+        os.environ.pop(name, None)
+    reset_proxy_cache()
     login_limiter.clear()
+    register_limiter.clear()
     explain_limiter.clear()
     report_limiter.clear()
     clear_throttle()
@@ -41,8 +50,15 @@ def _clear_all_limiters():
     try:
         yield
     finally:
-        os.environ.pop("TRUST_PROXY", None)
+        for name in (
+            "TRUST_PROXY",
+            "TRUSTED_PROXY_HOSTS",
+            "TRUSTED_PROXY_CIDRS",
+        ):
+            os.environ.pop(name, None)
+        reset_proxy_cache()
         login_limiter.clear()
+        register_limiter.clear()
         explain_limiter.clear()
         report_limiter.clear()
         clear_throttle()

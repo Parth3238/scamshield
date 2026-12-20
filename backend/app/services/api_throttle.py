@@ -11,13 +11,13 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-import os
 import time
 from collections.abc import Callable
 
 from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
+from app.core.client_ip import client_ip
 from app.core.rate_limit import build_limiter
 from app.models.db_models import ApiKey, ApiUsage, User
 
@@ -95,26 +95,6 @@ def clear_throttle() -> None:
     anon_daily_limiter.clear()
     _key_minute_limiters.clear()
     _key_daily_limiters.clear()
-
-
-def client_ip(request: Request) -> str:
-    """Return the caller IP.
-
-    Uses request.client.host only by default. The X-Forwarded-For header is
-    attacker-controlled (any client can send a fake one to dodge limits or
-    frame someone else), so it is ignored unless TRUST_PROXY=true is set in
-    the environment — only enable that behind a proxy you control that
-    strips or overwrites spoofed values.
-    """
-    if os.getenv("TRUST_PROXY", "").strip().lower() in ("1", "true", "yes", "on"):
-        fwd = request.headers.get("x-forwarded-for", "")
-        if fwd.strip():
-            first = fwd.split(",")[0].strip()
-            if first:
-                return first
-    if request.client is not None:
-        return request.client.host
-    return "unknown"
 
 
 def hash_api_key(raw: str) -> str:

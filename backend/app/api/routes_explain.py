@@ -50,6 +50,7 @@ from app.ai_services.retrieval import (
 )
 from app.ai_services.sanitize import sanitize_ai_text
 from app.api.deps import get_current_user_optional
+from app.core.client_ip import client_ip
 from app.core.database import get_db
 from app.core.rate_limit import build_limiter
 from app.models.db_models import Scan, User
@@ -62,7 +63,7 @@ from app.schemas.explain import (
     TechnicalIndicatorOut,
     VerifiedPatternOut,
 )
-from app.services.api_throttle import client_ip, rate_limit_headers
+from app.services.api_throttle import rate_limit_headers
 
 router = APIRouter()
 ai_logger = logging.getLogger("scamshield.ai")

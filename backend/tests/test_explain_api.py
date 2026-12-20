@@ -892,6 +892,34 @@ def test_explain_rate_limit_per_caller(db_factory, monkeypatch):
         explain_limiter.clear()
 
 
+def test_explain_rate_limit_separate_clients_behind_trusted_proxy(
+    db_factory, monkeypatch
+):
+    Session = db_factory
+    scan_id = _create_scan(Session)
+    provider = FakeLLM()
+    _wire_ai(monkeypatch, provider, None)
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.30/32")
+    proxy = TestClient(app, client=("10.0.0.30", 50000))
+    client_a = {"X-Forwarded-For": "203.0.113.40"}
+    client_b = {"X-Forwarded-For": "203.0.113.41"}
+
+    original_limit = explain_limiter.max_attempts
+    explain_limiter.max_attempts = 1
+    explain_limiter.clear()
+    try:
+        first = proxy.post(f"/api/scan/{scan_id}/explain", headers=client_a)
+        assert first.status_code == 200, first.text
+        second = proxy.post(f"/api/scan/{scan_id}/explain", headers=client_a)
+        assert second.status_code == 429
+        third = proxy.post(f"/api/scan/{scan_id}/explain", headers=client_b)
+        assert third.status_code == 200, third.text
+        assert len(provider.calls) == 2
+    finally:
+        explain_limiter.max_attempts = original_limit
+        explain_limiter.clear()
+
+
 def test_explain_returns_phase3_fields_with_real_retrieval_metadata(
     db_factory, monkeypatch
 ):

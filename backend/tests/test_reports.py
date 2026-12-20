@@ -274,6 +274,38 @@ def test_sixth_report_in_an_hour_gives_429(test_db):
     assert "retry-after" in {k.lower() for k in r.headers}
 
 
+def test_report_limit_per_client_behind_trusted_proxy(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.20/32")
+    proxy = TestClient(app, client=("10.0.0.20", 50000))
+    client_a = {"X-Forwarded-For": "203.0.113.30"}
+    client_b = {"X-Forwarded-For": "203.0.113.31"}
+    payload = {
+        "scam_type": "phishing",
+        "content": "Got this fake link asking for my OTP, please check it.",
+    }
+    for i in range(5):
+        r = proxy.post(
+            "/api/reports",
+            json={**payload, "target": f"https://proxy-rate{i}-test.xyz/x"},
+            headers=client_a,
+        )
+        assert r.status_code == 200, r.text
+    r = proxy.post(
+        "/api/reports",
+        json={**payload, "target": "https://proxy-rate5-test.xyz/x"},
+        headers=client_a,
+    )
+    assert r.status_code == 429
+    assert "retry-after" in {k.lower() for k in r.headers}
+
+    r = proxy.post(
+        "/api/reports",
+        json={**payload, "target": "https://proxy-rate-b-test.xyz/x"},
+        headers=client_b,
+    )
+    assert r.status_code == 200, r.text
+
+
 def test_admin_routes_need_admin(test_db):
     user = TestClient(app)
     _register(user, "normal@example.com")

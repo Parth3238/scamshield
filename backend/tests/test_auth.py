@@ -7,7 +7,13 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.deps import require_admin
-from app.api.routes_auth import REGISTER_MSG, login_limiter
+from app.api.routes_auth import (
+    REGISTER_MSG,
+    REGISTER_PER_HOUR,
+    REGISTER_RATE_LIMIT_MSG,
+    login_limiter,
+    register_limiter,
+)
 from app.api.routes_scan import get_fetch_function
 from app.core.database import get_db
 from app.core.rate_limit import RateLimiter
@@ -45,11 +51,13 @@ def test_db():
     app.dependency_overrides[get_db] = _override
     app.dependency_overrides[get_fetch_function] = lambda: _fail_fetch
     login_limiter.clear()
+    register_limiter.clear()
     try:
         yield TestingSession
     finally:
         app.dependency_overrides.clear()
         login_limiter.clear()
+        register_limiter.clear()
         engine.dispose()
 
 
@@ -82,6 +90,106 @@ def test_register_then_login_then_me(test_db):
     me = client.get("/api/auth/me")
     assert me.status_code == 200
     assert me.json() == body
+
+
+def test_registration_allows_up_to_limit(test_db):
+    client = TestClient(app, client=("198.51.100.10", 50000))
+    for index in range(REGISTER_PER_HOUR):
+        r = _register(client, f"allowed{index}@example.com")
+        assert r.status_code == 200, r.text
+        assert r.json() == {"message": REGISTER_MSG}
+
+
+def test_registration_limit_exceeded_gives_429(test_db):
+    client = TestClient(app, client=("198.51.100.20", 50000))
+    for index in range(REGISTER_PER_HOUR):
+        r = _register(client, f"limit{index}@example.com")
+        assert r.status_code == 200, r.text
+    r = _register(client, "blocked@example.com")
+    assert r.status_code == 429
+    assert r.json() == {"detail": REGISTER_RATE_LIMIT_MSG}
+    retry_after = r.headers.get("retry-after")
+    assert retry_after is not None and int(retry_after) > 0
+    # The blocked request must not create an account.
+    TestingSession = test_db
+    db = TestingSession()
+    try:
+        row = db.query(User).filter(User.email == "blocked@example.com").first()
+        assert row is None
+    finally:
+        db.close()
+
+
+def test_registration_limit_is_per_client_ip(test_db):
+    first = TestClient(app, client=("198.51.100.30", 50000))
+    second = TestClient(app, client=("198.51.100.31", 50000))
+    for index in range(REGISTER_PER_HOUR):
+        r = _register(first, f"ip-one-{index}@example.com")
+        assert r.status_code == 200, r.text
+    blocked = _register(first, "ip-one-blocked@example.com")
+    assert blocked.status_code == 429
+    assert blocked.json() == {"detail": REGISTER_RATE_LIMIT_MSG}
+    # A different client IP has its own bucket.
+    r = _register(second, "ip-two-allowed@example.com")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"message": REGISTER_MSG}
+
+
+def test_registration_limit_per_client_behind_trusted_proxy(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.10/32")
+    proxy = TestClient(app, client=("10.0.0.10", 50000))
+    attacker = {"X-Forwarded-For": "203.0.113.20"}
+    victim = {"X-Forwarded-For": "203.0.113.21"}
+    for index in range(REGISTER_PER_HOUR):
+        r = proxy.post(
+            "/api/auth/register",
+            json={
+                "email": f"proxy-attacker-{index}@example.com",
+                "password": "longpassword1",
+            },
+            headers=attacker,
+        )
+        assert r.status_code == 200, r.text
+    blocked = proxy.post(
+        "/api/auth/register",
+        json={
+            "email": "proxy-attacker-blocked@example.com",
+            "password": "longpassword1",
+        },
+        headers=attacker,
+    )
+    assert blocked.status_code == 429
+    assert blocked.json() == {"detail": REGISTER_RATE_LIMIT_MSG}
+    # The victim's forwarded IP is not locked out by the attacker.
+    r = proxy.post(
+        "/api/auth/register",
+        json={"email": "proxy-victim@example.com", "password": "longpassword1"},
+        headers=victim,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"message": REGISTER_MSG}
+
+
+def test_spoofed_registration_xff_from_untrusted_peer_is_ignored(test_db):
+    client = TestClient(app, client=("198.51.100.40", 50000))
+    for index in range(REGISTER_PER_HOUR):
+        r = client.post(
+            "/api/auth/register",
+            json={
+                "email": f"spoofed-{index}@example.com",
+                "password": "longpassword1",
+            },
+            headers={"X-Forwarded-For": f"203.0.113.{index + 1}"},
+        )
+        assert r.status_code == 200, r.text
+    r = client.post(
+        "/api/auth/register",
+        json={"email": "spoofed-blocked@example.com", "password": "longpassword1"},
+        headers={"X-Forwarded-For": "203.0.113.99"},
+    )
+    assert r.status_code == 429
+    assert r.json() == {"detail": REGISTER_RATE_LIMIT_MSG}
+    assert "retry-after" in {k.lower() for k in r.headers}
 
 
 def test_wrong_password_and_unknown_email_identical_401(test_db):
@@ -177,6 +285,52 @@ def test_sixth_failed_login_gives_429(test_db):
     r = _login(client, "locked@example.com", "wrongpassword1")
     assert r.status_code == 429
     assert "retry-after" in {k.lower() for k in r.headers}
+
+
+def test_login_limit_per_client_behind_trusted_proxy(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.10/32")
+    proxy = TestClient(app, client=("10.0.0.10", 50000))
+    _register(proxy, "proxied@example.com")
+    attacker = {"X-Forwarded-For": "203.0.113.20"}
+    victim = {"X-Forwarded-For": "203.0.113.21"}
+    for _ in range(5):
+        r = proxy.post(
+            "/api/auth/login",
+            json={"email": "proxied@example.com", "password": "wrongpassword1"},
+            headers=attacker,
+        )
+        assert r.status_code == 401
+    r = proxy.post(
+        "/api/auth/login",
+        json={"email": "proxied@example.com", "password": "wrongpassword1"},
+        headers=attacker,
+    )
+    assert r.status_code == 429
+    # The victim's separate client IP is not locked out by the attacker.
+    r = proxy.post(
+        "/api/auth/login",
+        json={"email": "proxied@example.com", "password": "longpassword1"},
+        headers=victim,
+    )
+    assert r.status_code == 200, r.text
+
+
+def test_spoofed_login_xff_from_untrusted_peer_is_ignored(test_db):
+    client = TestClient(app)
+    _register(client, "spoofed@example.com")
+    for index in range(5):
+        r = client.post(
+            "/api/auth/login",
+            json={"email": "spoofed@example.com", "password": "wrongpassword1"},
+            headers={"X-Forwarded-For": f"203.0.113.{index + 1}"},
+        )
+        assert r.status_code == 401
+    r = client.post(
+        "/api/auth/login",
+        json={"email": "spoofed@example.com", "password": "wrongpassword1"},
+        headers={"X-Forwarded-For": "203.0.113.99"},
+    )
+    assert r.status_code == 429
 
 
 def test_rate_limiter_window_with_fake_clock():

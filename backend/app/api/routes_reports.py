@@ -11,6 +11,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user_optional, require_admin
+from app.core.client_ip import client_ip
 from app.core.database import get_db
 from app.core.rate_limit import build_limiter
 from app.models.db_models import Campaign, Indicator, Report, User
@@ -61,12 +62,6 @@ report_limiter = build_limiter(5, 60 * 60, scope="report")
 DUPLICATE_WINDOW = datetime.timedelta(hours=24)
 TRENDING_WINDOW = datetime.timedelta(days=7)
 SAMPLE_TARGET_LIMIT = 3
-
-
-def _client_ip(request: Request) -> str:
-    if request.client is not None:
-        return request.client.host
-    return "unknown"
 
 
 def _reporter_key(user: User | None, ip: str) -> str:
@@ -122,7 +117,7 @@ def submit_report(
     )
     for k, v in rate_limit_headers(limit, remaining).items():
         response.headers[k] = v
-    ip = _client_ip(request)
+    ip = client_ip(request)
     rate_key = _rate_key(caller, ip)
     blocked, retry_after = report_limiter.is_blocked(rate_key)
     if blocked:

@@ -21,7 +21,7 @@ if (-not $env:SECRET_KEY) {
 
 Push-Location $Backend
 try {
-    $UvicornArgs = @("-m", "uvicorn", "app.main:app", "--reload")
+    $UvicornArgs = @("-m", "uvicorn", "app.main:app", "--reload", "--no-proxy-headers")
     $EnvFile = Join-Path $Backend ".env"
     if (Test-Path -LiteralPath $EnvFile) {
         $UvicornArgs += @("--env-file", $EnvFile)

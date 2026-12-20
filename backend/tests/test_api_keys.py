@@ -80,7 +80,8 @@ def test_db():
         report_limiter.clear()
         clear_throttle()
         reset_throttle_clock()
-        os.environ.pop("TRUST_PROXY", None)
+        os.environ.pop("TRUSTED_PROXY_HOSTS", None)
+        os.environ.pop("TRUSTED_PROXY_CIDRS", None)
         engine.dispose()
 
 
@@ -393,19 +394,68 @@ def test_forwarded_for_ignored_by_default(test_db):
     assert r.status_code == 429
 
 
-def test_forwarded_for_trusted_when_env_set(test_db, monkeypatch):
-    monkeypatch.setenv("TRUST_PROXY", "true")
-    anon = TestClient(app)
+def test_forwarded_for_trusted_only_from_configured_proxy(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.5/32")
+    anon = TestClient(app, client=("10.0.0.5", 50000))
     for _ in range(10):
         assert _scan_message(anon).status_code == 200
     assert _scan_message(anon).status_code == 429
-    # Behind a trusted proxy the header identifies a different client.
+    # Behind a configured trusted proxy the header identifies a different
+    # client and gets its own bucket.
     r = anon.post(
         "/api/scan",
         json={"type": "message", "input": "Hi, are we meeting for dinner at 8?"},
-        headers={"X-Forwarded-For": "9.9.9.9"},
+        headers={"X-Forwarded-For": "203.0.113.10"},
     )
     assert r.status_code == 200, r.text
+
+
+def test_two_clients_behind_trusted_proxy_get_separate_limits(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.5/32")
+    proxy = TestClient(app, client=("10.0.0.5", 50000))
+    client_a = {"X-Forwarded-For": "203.0.113.10"}
+    client_b = {"X-Forwarded-For": "203.0.113.11"}
+    for _ in range(10):
+        assert _scan_message(proxy, headers=client_a).status_code == 200
+    assert _scan_message(proxy, headers=client_a).status_code == 429
+    assert _scan_message(proxy, headers=client_b).status_code == 200
+    assert _scan_message(proxy, headers=client_a).status_code == 429
+
+
+def test_spoofed_forwarded_for_from_untrusted_peer_is_ignored(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.99.0.0/24")
+    direct = TestClient(app, client=("198.51.100.20", 50000))
+    for index in range(10):
+        r = _scan_message(
+            direct, headers={"X-Forwarded-For": f"203.0.113.{index + 1}"}
+        )
+        assert r.status_code == 200, r.text
+    r = _scan_message(direct, headers={"X-Forwarded-For": "203.0.113.99"})
+    assert r.status_code == 429
+
+
+def test_malformed_forwarded_for_falls_back_to_trusted_peer(test_db, monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.5/32")
+    proxy = TestClient(app, client=("10.0.0.5", 50000))
+    malformed_headers = [
+        "",
+        "not-an-ip",
+        "203.0.113.1, 198.51.100.2",
+        "203.0.113.1:443",
+    ]
+    for index in range(10):
+        r = _scan_message(
+            proxy,
+            headers={"X-Forwarded-For": malformed_headers[index % 4]},
+        )
+        assert r.status_code == 200, r.text
+    r = _scan_message(proxy, headers={"X-Forwarded-For": "not-an-ip"})
+    assert r.status_code == 429
+    # A valid single forwarded IP still gets a separate identity.
+    assert (
+        _scan_message(proxy, headers={"X-Forwarded-For": "203.0.113.50"}).status_code
+        == 200
+    )
 
 # --- Usage ---
 

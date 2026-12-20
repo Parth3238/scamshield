@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import COOKIE_NAME, get_current_user
+from app.core.client_ip import client_ip
 from app.core.config import ACCESS_TOKEN_MINUTES, COOKIE_SECURE
 from app.core.database import get_db
 from app.core.rate_limit import build_limiter
@@ -24,21 +25,35 @@ router = APIRouter()
 REGISTER_MSG = "If this email can be registered, your account is created"
 LOGIN_FAILED_MSG = "Invalid email or password"
 RATE_LIMIT_MSG = "Too many failed login attempts. Try again later."
+REGISTER_RATE_LIMIT_MSG = "Too many registration attempts. Try again later."
 
 # Login attempts: Redis-backed when REDIS_URL is set (shared across
 # processes), in-memory otherwise. Redis keys are hashed, so raw
 # emails never reach Redis.
 login_limiter = build_limiter(5, 15 * 60, scope="login")
 
-
-def _client_ip(request: Request) -> str:
-    if request.client is not None:
-        return request.client.host
-    return "unknown"
+# Registration attempts: 5 per hour per client IP, with the same shared
+# Redis-backed limiter (in-memory fallback) as the other endpoints.
+REGISTER_PER_HOUR = 5
+register_limiter = build_limiter(REGISTER_PER_HOUR, 60 * 60, scope="register")
 
 
 @router.post("/api/auth/register", response_model=MessageOut)
-def register(req: RegisterRequest, db: Session = Depends(get_db)):
+def register(
+    req: RegisterRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    ip = client_ip(request)
+    rate_key = f"ip:{ip}"
+    blocked, retry_after = register_limiter.is_blocked(rate_key)
+    if blocked:
+        raise HTTPException(
+            status_code=429,
+            detail=REGISTER_RATE_LIMIT_MSG,
+            headers={"Retry-After": str(retry_after)},
+        )
+    register_limiter.record_hit(rate_key)
     email = (req.email or "").strip().lower()
     existing = db.query(User).filter(User.email == email).first()
     if existing is not None:
@@ -70,7 +85,7 @@ def login(
     db: Session = Depends(get_db),
 ):
     email = (req.email or "").strip().lower()
-    key = f"{email}|{_client_ip(request)}"
+    key = f"{email}|{client_ip(request)}"
     blocked, retry_after = login_limiter.is_blocked(key)
     if blocked:
         raise HTTPException(
