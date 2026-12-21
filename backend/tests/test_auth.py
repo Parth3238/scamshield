@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.api.deps import require_admin
 from app.api.routes_auth import (
+    RATE_LIMIT_MSG,
     REGISTER_MSG,
     REGISTER_PER_HOUR,
     REGISTER_RATE_LIMIT_MSG,
@@ -330,6 +331,172 @@ def test_spoofed_login_xff_from_untrusted_peer_is_ignored(test_db):
         json={"email": "spoofed@example.com", "password": "wrongpassword1"},
         headers={"X-Forwarded-For": "203.0.113.99"},
     )
+    assert r.status_code == 429
+
+
+def test_failed_logins_across_different_emails_share_ip_limit(test_db):
+    client = TestClient(app, client=("198.51.100.50", 50000))
+    for index in range(5):
+        r = _login(client, f"victim{index}@example.com", "wrongpassword1")
+        assert r.status_code == 401
+    r = _login(client, "another-victim@example.com", "wrongpassword1")
+    assert r.status_code == 429
+    assert r.json() == {"detail": RATE_LIMIT_MSG}
+    assert int(r.headers["retry-after"]) > 0
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert r.headers["X-Request-ID"]
+
+
+def test_login_limit_ignores_email_casing_and_whitespace_variations(test_db):
+    client = TestClient(app, client=("198.51.100.51", 50000))
+    _register(client, "casetest@example.com")
+    variants = [
+        "CaseTest@Example.com",
+        "  casetest@example.com  ",
+        "CASETEST@EXAMPLE.COM",
+        "\tCaseTest@EXAMPLE.com\t",
+        "casetest@Example.Com",
+    ]
+    for email in variants:
+        r = _login(client, email, "wrongpassword1")
+        assert r.status_code == 401
+    r = _login(client, "  CASEtest@example.COM  ", "longpassword1")
+    assert r.status_code == 429
+    assert r.json() == {"detail": RATE_LIMIT_MSG}
+
+
+def test_login_with_casing_and_whitespace_still_works(test_db):
+    client = TestClient(app, client=("198.51.100.52", 50000))
+    _register(client, "norm@example.com")
+    r = _login(client, "  NoRm@Example.COM  ", "longpassword1")
+    assert r.status_code == 200, r.text
+    assert r.json()["email"] == "norm@example.com"
+
+
+def test_malformed_login_attempts_share_ip_limit(test_db):
+    client = TestClient(app, client=("198.51.100.53", 50000))
+    bad_payloads = [
+        {"email": "not-an-email", "password": "wrongpassword1"},
+        {"email": "valid@example.com", "password": ""},
+        {"email": "valid@example.com"},
+        {"password": "wrongpassword1"},
+        {"email": "x" * 400, "password": "wrongpassword1"},
+    ]
+    for payload in bad_payloads:
+        r = client.post("/api/auth/login", json=payload)
+        assert r.status_code == 422
+    r = _login(client, "valid@example.com", "wrongpassword1")
+    assert r.status_code == 429
+    assert r.json() == {"detail": RATE_LIMIT_MSG}
+    # Once blocked, malformed payloads get the throttle response too.
+    r = client.post(
+        "/api/auth/login",
+        json={"email": "not-an-email", "password": "wrongpassword1"},
+    )
+    assert r.status_code == 429
+
+
+def test_malformed_json_login_attempts_share_ip_limit(test_db):
+    client = TestClient(app, client=("198.51.100.54", 50000))
+    for _ in range(5):
+        r = client.post(
+            "/api/auth/login",
+            content=b"{not valid json",
+            headers={"Content-Type": "application/json"},
+        )
+        assert r.status_code == 422
+    r = _login(client, "valid@example.com", "wrongpassword1")
+    assert r.status_code == 429
+
+
+def test_login_limit_covers_alternate_trailing_slash_paths(test_db):
+    client = TestClient(app, client=("198.51.100.55", 50000))
+    for _ in range(5):
+        r = client.post(
+            "/api/auth/login/",
+            json={"email": "nosuch@example.com", "password": "wrongpassword1"},
+        )
+        assert r.status_code == 401
+    r = client.post(
+        "/api/auth/login",
+        json={"email": "nosuch@example.com", "password": "wrongpassword1"},
+    )
+    assert r.status_code == 429
+
+    no_redirect = TestClient(
+        app, client=("198.51.100.55", 50000), follow_redirects=False
+    )
+    for path in [
+        "/api/auth/login/",
+        "/api/auth/login//",
+        "/api/auth/%6cogin",
+    ]:
+        r = no_redirect.post(
+            path,
+            json={"email": "nosuch@example.com", "password": "wrongpassword1"},
+        )
+        assert r.status_code == 429, (path, r.status_code, r.text)
+
+
+def test_login_limit_is_isolated_per_client_ip(test_db):
+    first = TestClient(app, client=("198.51.100.60", 50000))
+    second = TestClient(app, client=("198.51.100.61", 50000))
+    _register(second, "isolated@example.com")
+    for index in range(5):
+        r = _login(first, f"different{index}@example.com", "wrongpassword1")
+        assert r.status_code == 401
+    assert (
+        _login(first, "different0@example.com", "wrongpassword1").status_code
+        == 429
+    )
+    r = _login(second, "isolated@example.com", "longpassword1")
+    assert r.status_code == 200, r.text
+
+
+def test_login_limit_across_forwarded_ips_behind_trusted_proxy(
+    test_db, monkeypatch
+):
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.10/32")
+    proxy = TestClient(app, client=("10.0.0.10", 50000))
+    attacker = {"X-Forwarded-For": "203.0.113.30"}
+    victim = {"X-Forwarded-For": "203.0.113.31"}
+    for index in range(5):
+        r = proxy.post(
+            "/api/auth/login",
+            json={
+                "email": f"proxy-victim-{index}@example.com",
+                "password": "wrongpassword1",
+            },
+            headers=attacker,
+        )
+        assert r.status_code == 401
+    r = proxy.post(
+        "/api/auth/login",
+        json={"email": "proxy-other@example.com", "password": "wrongpassword1"},
+        headers=attacker,
+    )
+    assert r.status_code == 429
+    # The victim's forwarded IP has its own bucket.
+    r = proxy.post(
+        "/api/auth/login",
+        json={"email": "proxy-other@example.com", "password": "wrongpassword1"},
+        headers=victim,
+    )
+    assert r.status_code == 401
+
+
+def test_successful_login_does_not_reset_ip_wide_failures(test_db):
+    client = TestClient(app, client=("198.51.100.70", 50000))
+    _register(client, "own@example.com")
+    for index in range(4):
+        r = _login(client, f"victim{index}@example.com", "wrongpassword1")
+        assert r.status_code == 401
+    # Attacker's own valid account logs in, but must not clear IP failures.
+    r = _login(client, "own@example.com", "longpassword1")
+    assert r.status_code == 200, r.text
+    r = _login(client, "victim4@example.com", "wrongpassword1")
+    assert r.status_code == 401
+    r = _login(client, "victim5@example.com", "wrongpassword1")
     assert r.status_code == 429
 
 

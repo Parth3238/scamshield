@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import inspect
 
-from app.api.routes_auth import router as auth_router
+from app.api.routes_auth import LoginThrottleMiddleware, router as auth_router
 from app.api.routes_explain import router as explain_router
 from app.api.routes_keys import router as keys_router
 from app.api.routes_knowledge import router as knowledge_router
@@ -125,7 +125,9 @@ def create_app(environment: str | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    # First added = outermost.
+    # Added first = innermost, so the shared middleware below still adds
+    # request IDs, security headers and CORS headers to login 429 responses.
+    application.add_middleware(LoginThrottleMiddleware)
     application.add_middleware(RequestIDMiddleware)
     application.add_middleware(SecurityHeadersMiddleware)
     application.add_middleware(CorsMiddleware)

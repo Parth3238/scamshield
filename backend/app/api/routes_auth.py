@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.deps import COOKIE_NAME, get_current_user
 from app.core.client_ip import client_ip
@@ -28,9 +31,72 @@ RATE_LIMIT_MSG = "Too many failed login attempts. Try again later."
 REGISTER_RATE_LIMIT_MSG = "Too many registration attempts. Try again later."
 
 # Login attempts: Redis-backed when REDIS_URL is set (shared across
-# processes), in-memory otherwise. Redis keys are hashed, so raw
-# emails never reach Redis.
+# processes), in-memory otherwise. Redis keys are hashed, so raw IPs never
+# reach Redis. Throttled per canonical client IP (not per email) so changing
+# the email, casing/whitespace, malformed payloads, or trailing-slash paths
+# cannot mint a fresh bucket.
 login_limiter = build_limiter(5, 15 * 60, scope="login")
+
+LOGIN_PATH = "/api/auth/login"
+
+
+def _login_rate_key(request: Request) -> str:
+    return f"ip:{client_ip(request)}"
+
+
+class LoginThrottleMiddleware:
+    """Throttle login attempts per client IP before body validation.
+
+    Runs around every POST to the login endpoint (including trailing-slash
+    variants) so malformed requests that fail validation still count as failed
+    login attempts. A blocked request gets the same 429 response shape as
+    before. Failed 4xx responses record one failure; successful logins do not
+    reset the IP-wide failure window, because otherwise anyone with one valid
+    account could clear the counter and bypass the throttle for other accounts.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        method = (scope.get("method") or "").upper()
+        path = scope.get("path") or ""
+        if method != "POST" or path.rstrip("/") != LOGIN_PATH:
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope)
+        key = _login_rate_key(request)
+        blocked, retry_after = await run_in_threadpool(
+            login_limiter.is_blocked, key
+        )
+        if blocked:
+            response = JSONResponse(
+                status_code=429,
+                content={"detail": RATE_LIMIT_MSG},
+                headers={"Retry-After": str(retry_after)},
+            )
+            await response(scope, receive, send)
+            return
+
+        recorded = False
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal recorded
+            if (
+                not recorded
+                and message.get("type") == "http.response.start"
+                and 400 <= int(message.get("status", 0)) < 500
+                and message.get("status") != 429
+            ):
+                recorded = True
+                await run_in_threadpool(login_limiter.record_failure, key)
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 # Registration attempts: 5 per hour per client IP, with the same shared
 # Redis-backed limiter (in-memory fallback) as the other endpoints.
@@ -85,14 +151,6 @@ def login(
     db: Session = Depends(get_db),
 ):
     email = (req.email or "").strip().lower()
-    key = f"{email}|{client_ip(request)}"
-    blocked, retry_after = login_limiter.is_blocked(key)
-    if blocked:
-        raise HTTPException(
-            status_code=429,
-            detail=RATE_LIMIT_MSG,
-            headers={"Retry-After": str(retry_after)},
-        )
     user = db.query(User).filter(User.email == email).first()
     if user is None:
         # Dummy check so unknown emails cost the same time as wrong passwords.
@@ -104,9 +162,7 @@ def login(
     else:
         ok = verify_password(user.password_hash, req.password)
     if not ok or user is None:
-        login_limiter.record_failure(key)
         raise HTTPException(status_code=401, detail=LOGIN_FAILED_MSG)
-    login_limiter.reset(key)
     token = create_access_token(user.id)
     response.set_cookie(
         COOKIE_NAME,
