@@ -156,14 +156,64 @@ def _tricky_ipv4_to_ip(host: str) -> ipaddress.IPv4Address | None:
 
 def _is_blocked_ip(ip: ipaddress._BaseAddress) -> bool:
     """True when the IP must never be fetched (private/loopback/etc)."""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None and _is_blocked_ip(mapped):
+        return True
     return bool(
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
     )
+
+
+# Hostnames that must never be resolved or contacted even if a resolver would
+# return a public address (RFC 6761/8375 special-use and cloud metadata names).
+_DISALLOWED_HOSTNAMES = {
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+    "metadata",
+    "metadata.google.internal",
+    "instance-data",
+    "instance-data.ec2.internal",
+}
+_DISALLOWED_HOST_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+)
+
+
+def _is_disallowed_hostname(host: str) -> bool:
+    """True for internal/special-use hostnames and malformed host labels."""
+    normalized = host.lower().rstrip(".")
+    if (
+        not normalized
+        or normalized.startswith(".")
+        or ".." in normalized
+        or "\\" in normalized
+        or "%" in normalized
+        or not normalized.isascii()
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in normalized)
+    ):
+        return True
+    if normalized in _DISALLOWED_HOSTNAMES:
+        return True
+    if normalized.endswith(_DISALLOWED_HOST_SUFFIXES):
+        return True
+    # Single-label names are resolved through local/internal search domains,
+    # never public DNS; IP literals were already handled by the caller.
+    if ":" not in normalized and "." not in normalized:
+        return True
+    return False
 
 
 def _check_ip_list(ips: list[ipaddress._BaseAddress], url: str) -> None:
@@ -188,21 +238,34 @@ def default_resolver(hostname: str) -> list[str]:
     return [sockaddr[0] for _, _, _, _, sockaddr in infos]
 
 
-def validate_url(url: str, resolver: Resolver = default_resolver):
-    """Validate scheme, port and resolved IPs.
+def validate_url(
+    url: str,
+    resolver: Resolver = default_resolver,
+    *,
+    allowed_schemes: set[str] | frozenset[str] | None = None,
+    allowed_ports: set[int] | frozenset[int] | None = None,
+):
+    """Validate scheme, port, hostname and resolved IPs.
 
     Returns (parsed_url, pinned_ips): pinned_ips is the list of validated IP
     strings to connect to for a DNS hostname, or None for IP literals (which
     need no DNS and are already pinned). Raises BlockedURLError when anything
-    is disallowed.
+    is disallowed. allowed_schemes/allowed_ports default to this module's
+    general web-fetch allow-list; callers can pass stricter sets (e.g. the
+    RDAP lookup only allows https on port 443).
     """
+    schemes = (
+        ALLOWED_SCHEMES if allowed_schemes is None else {s.lower() for s in allowed_schemes}
+    )
+    ports = ALLOWED_PORTS if allowed_ports is None else set(allowed_ports)
+
     try:
         parsed = urlparse(url)
     except Exception as exc:
         raise BlockedURLError(f"unparseable URL {url!r}: {exc}") from exc
 
     scheme = (parsed.scheme or "").lower()
-    if scheme not in ALLOWED_SCHEMES:
+    if scheme not in schemes:
         raise BlockedURLError(f"blocked scheme {scheme!r} for URL {url!r}")
 
     host = parsed.hostname
@@ -214,8 +277,8 @@ def validate_url(url: str, resolver: Resolver = default_resolver):
         raw_port = parsed.port
     except ValueError as exc:
         raise BlockedURLError(f"invalid port for URL {url!r}: {exc}") from exc
-    port = raw_port if raw_port is not None else DEFAULT_PORTS[scheme]
-    if port not in ALLOWED_PORTS:
+    port = raw_port if raw_port is not None else DEFAULT_PORTS.get(scheme)
+    if port is None or port not in ports:
         raise BlockedURLError(f"blocked port {port} for URL {url!r}")
 
     # 1) Tricky numeric IPv4 forms (decimal/hex/octal) first, because
@@ -237,6 +300,11 @@ def validate_url(url: str, resolver: Resolver = default_resolver):
         _check_ip_list([literal], url)
         return parsed, None
 
+    # Never let special-use/internal hostnames through even if DNS would
+    # report a public address (or a hostile resolver tries to bypass this).
+    if _is_disallowed_hostname(host):
+        raise BlockedURLError(f"blocked hostname {host!r} for URL {url!r}")
+
     # 3) DNS hostnames: resolve ONCE and check EVERY address (IPv4 + IPv6).
     # The caller must connect to one of the returned IPs, never resolve again.
     ip_strings = resolver(host)
@@ -250,6 +318,18 @@ def validate_url(url: str, resolver: Resolver = default_resolver):
             raise BlockedURLError(f"unparseable DNS IP {ip_str!r}: {exc}") from exc
     _check_ip_list(resolved, url)
     return parsed, [str(ip) for ip in resolved]
+
+
+def validate_public_https_url(
+    url: str, resolver: Resolver = default_resolver
+):
+    """RDAP-style validation: public HTTPS only, default HTTPS port only."""
+    return validate_url(
+        url,
+        resolver=resolver,
+        allowed_schemes={"https"},
+        allowed_ports={443},
+    )
 
 
 def _wire_request(parsed, pinned_ip: str | None):
@@ -284,6 +364,11 @@ def _wire_request(parsed, pinned_ip: str | None):
     # even though the socket goes to the pinned IP.
     extensions = {"sni_hostname": host} if scheme == "https" else {}
     return wire_url, headers, extensions
+
+
+def build_wire_request(parsed, pinned_ip: str | None):
+    """Public wrapper for building a pinned-IP request (see _wire_request)."""
+    return _wire_request(parsed, pinned_ip)
 
 
 def _format_cert_issuer(issuer) -> str | None:

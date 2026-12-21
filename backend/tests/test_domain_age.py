@@ -7,11 +7,13 @@ overrides, and cache expiry uses explicit fake datetimes.
 from __future__ import annotations
 
 import datetime
+import socket
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import app.services.domain_age as domain_age_module
 from app.api.routes_scan import get_age_lookup, get_fetch_function
 from app.core.database import get_db
 from app.main import app
@@ -21,17 +23,49 @@ from app.services.safe_fetch import FetchResult
 from app.services.url_analyzer import analyze_url, check_domain_age
 
 UTC = datetime.timezone.utc
+PUBLIC_IP = "93.184.216.34"
+PUBLIC_IP_2 = "93.184.216.35"
+PUBLIC_IP_3 = "93.184.216.36"
 
 
 def _now() -> datetime.datetime:
     return datetime.datetime.now(UTC)
 
 
+@pytest.fixture(autouse=True)
+def _fake_public_dns(monkeypatch):
+    """Keep existing tests offline: rdap.org resolves to a public IP."""
+    monkeypatch.setattr(
+        domain_age_module, "default_resolver", lambda host: [PUBLIC_IP]
+    )
+
+
+def _registration_response(days_ago=12):
+    created = (_now() - datetime.timedelta(days=days_ago)).isoformat()
+    return httpx.Response(
+        200,
+        json={"events": [{"eventAction": "registration", "eventDate": created}]},
+    )
+
+
+def _resolver(answers, calls=None):
+    def resolve(host):
+        if calls is not None:
+            calls.append(host)
+        if host not in answers:
+            return []
+        value = answers[host]
+        return list(value)
+
+    return resolve
+
+
 def _rdap_transport(days_ago=None, status=200, raw=None, calls=None):
     def handler(request: httpx.Request) -> httpx.Response:
         if calls is not None:
             calls.append(str(request.url))
-        assert request.url.host == "rdap.org", request.url
+        assert request.url.scheme == "https", request.url
+        assert request.headers.get("host") == "rdap.org", request.headers
         if status != 200:
             return httpx.Response(status, text="nope")
         if raw is not None:
@@ -189,6 +223,525 @@ def test_rdap_oversize_body_returns_none():
     assert (
         get_domain_age_days("example.xyz", transport=_rdap_transport(raw=big)) is None
     )
+
+
+# --- RDAP redirect SSRF protections ---
+
+
+def test_rdap_public_redirect_to_other_host_is_validated_and_pinned():
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("host")
+        seen.append((str(request.url), host, request.extensions.get("sni_hostname")))
+        if host == "rdap.org":
+            return httpx.Response(
+                302,
+                headers={"location": "https://registry.example/domain/example.xyz"},
+            )
+        assert host == "registry.example"
+        return _registration_response(12)
+
+    resolver = _resolver(
+        {"rdap.org": [PUBLIC_IP], "registry.example": [PUBLIC_IP_2]}
+    )
+    age = get_domain_age_days(
+        "example.xyz",
+        transport=httpx.MockTransport(handler),
+        resolver=resolver,
+    )
+    assert age is not None and 11 <= age <= 13
+    assert seen == [
+        (
+            f"https://{PUBLIC_IP}/domain/example.xyz",
+            "rdap.org",
+            "rdap.org",
+        ),
+        (
+            f"https://{PUBLIC_IP_2}/domain/example.xyz",
+            "registry.example",
+            "registry.example",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "location,expected_path",
+    [
+        (
+            "/domain/example.xyz/redirected",
+            "/domain/example.xyz/redirected",
+        ),
+        ("//rdap.org/domain/example.xyz/alt", "/domain/example.xyz/alt"),
+    ],
+)
+def test_rdap_relative_public_redirect_revalidates_each_hop(
+    location, expected_path
+):
+    calls: list[str] = []
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if len(requests) == 1:
+            return httpx.Response(302, headers={"location": location})
+        return _registration_response(12)
+
+    resolver = _resolver({"rdap.org": [PUBLIC_IP]}, calls)
+    age = get_domain_age_days(
+        "example.xyz",
+        transport=httpx.MockTransport(handler),
+        resolver=resolver,
+    )
+    assert age is not None and 11 <= age <= 13
+    assert calls == ["rdap.org", "rdap.org"]
+    assert requests == ["/domain/example.xyz", expected_path]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://127.0.0.1/x",
+        "https://127.1/x",
+        "https://2130706433/x",
+        "https://0x7f000001/x",
+        "https://0.0.0.0/x",
+        "https://10.0.0.1/x",
+        "https://172.16.0.1/x",
+        "https://192.168.1.1/x",
+        "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/x",
+        "https://198.18.0.1/x",
+        "https://192.0.2.1/x",
+        "https://[::1]/x",
+        "https://[fc00::1]/x",
+        "https://[fe80::1]/x",
+        "https://[::ffff:127.0.0.1]/x",
+        "https://[2001:db8::1]/x",
+        "//127.0.0.1/x",
+        "https://public.example@127.0.0.1/x",
+        "https://127.0.0.1#@public.example/x",
+        "https://127%2e0%2e0%2e1/x",
+    ],
+)
+def test_rdap_redirect_to_private_or_reserved_ip_is_blocked(location):
+    requests: list[str] = []
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    resolver = _resolver({"rdap.org": [PUBLIC_IP]}, calls)
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=resolver,
+        )
+        is None
+    )
+    assert requests == [f"https://{PUBLIC_IP}/domain/example.xyz"]
+    assert calls == ["rdap.org"]
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://public.example:8443/x",
+        "https://public.example:80/x",
+        "http://public.example/x",
+        "ftp://public.example/x",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/plain,hello",
+    ],
+)
+def test_rdap_redirect_to_disallowed_scheme_or_port_is_blocked(location):
+    requests: list[str] = []
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    resolver = _resolver(
+        {"rdap.org": [PUBLIC_IP], "public.example": [PUBLIC_IP_2]}, calls
+    )
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=resolver,
+        )
+        is None
+    )
+    assert len(requests) == 1
+    assert calls == ["rdap.org"]
+
+
+@pytest.mark.parametrize(
+    "location,answers",
+    [
+        ("https://localhost/x", {"localhost": [PUBLIC_IP]}),
+        ("https://localhost/x", {"localhost": ["127.0.0.1"]}),
+        ("https://sub.localhost/x", {"sub.localhost": [PUBLIC_IP]}),
+        ("https://printer.local/x", {"printer.local": [PUBLIC_IP]}),
+        (
+            "https://metadata.google.internal/x",
+            {"metadata.google.internal": [PUBLIC_IP]},
+        ),
+        ("https://intranet/x", {"intranet": [PUBLIC_IP]}),
+        ("https://internal.example/x", {"internal.example": ["10.0.0.1"]}),
+        ("https://internal.example/x", {"internal.example": ["127.0.0.1"]}),
+        ("https://internal.example/x", {"internal.example": ["169.254.169.254"]}),
+        (
+            "https://rebind.example/x",
+            {"rebind.example": [PUBLIC_IP, "127.0.0.1"]},
+        ),
+        (
+            "https://rebind.example/x",
+            {"rebind.example": ["127.0.0.1", PUBLIC_IP]},
+        ),
+        ("https://v6.example/x", {"v6.example": ["::1"]}),
+        (
+            "https://mixed-v6.example/x",
+            {
+                "mixed-v6.example": [
+                    "2606:2800:220:1:248:1893:25c8:1946",
+                    "fe80::1",
+                ]
+            },
+        ),
+        ("https://empty.example/x", {"empty.example": []}),
+        ("https://badip.example/x", {"badip.example": ["not-an-ip"]}),
+    ],
+)
+def test_rdap_redirect_hostname_resolution_is_validated(location, answers):
+    requests: list[str] = []
+    mapping = {"rdap.org": [PUBLIC_IP], **answers}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=_resolver(mapping),
+        )
+        is None
+    )
+    assert requests == [f"https://{PUBLIC_IP}/domain/example.xyz"]
+
+
+def test_rdap_redirect_hostname_resolution_error_is_blocked():
+    requests: list[str] = []
+
+    def resolver(host: str) -> list[str]:
+        if host == "rdap.org":
+            return [PUBLIC_IP]
+        raise socket.gaierror("dns failure")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(
+            302, headers={"location": "https://lookup-fails.example/x"}
+        )
+
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=resolver,
+        )
+        is None
+    )
+    assert len(requests) == 1
+
+
+def test_rdap_initial_host_resolving_private_is_blocked():
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return _registration_response(12)
+
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=lambda host: ["127.0.0.1"],
+        )
+        is None
+    )
+    assert requests == []
+
+
+def test_rdap_dns_resolver_failure_fails_closed():
+    def resolver(host: str) -> list[str]:
+        raise socket.gaierror("dns down")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("must not connect when resolution fails")
+
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=resolver,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "",
+        "   ",
+        "https://",
+        "://missing-scheme",
+        "not a url",
+        "https://[::1",
+        "https://public.example\\@127.0.0.1/x",
+        "\\\\127.0.0.1/x",
+        "https://public.example:bad/x",
+        "https://user@:443/x",
+    ],
+)
+def test_rdap_redirect_malformed_location_is_rejected(location):
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(302, headers={"location": location})
+
+    resolver = _resolver(
+        {"rdap.org": [PUBLIC_IP], "public.example": [PUBLIC_IP_2]}
+    )
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=resolver,
+        )
+        is None
+    )
+    assert len(requests) == 1
+
+
+def test_rdap_redirect_missing_location_is_rejected():
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(302)
+
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=_resolver({"rdap.org": [PUBLIC_IP]}),
+        )
+        is None
+    )
+    assert len(requests) == 1
+
+
+def test_rdap_redirect_overlong_location_is_rejected():
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"location": "https://public.example/" + ("a" * 3000)},
+        )
+
+    resolver = _resolver(
+        {"rdap.org": [PUBLIC_IP], "public.example": [PUBLIC_IP_2]}
+    )
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=resolver,
+        )
+        is None
+    )
+    assert len(requests) == 1
+
+
+def test_rdap_public_redirect_chain_revalidates_each_hop():
+    calls: list[str] = []
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.headers.get("host")
+        seen.append((str(request.url), host, request.extensions.get("sni_hostname")))
+        if host == "rdap.org":
+            return httpx.Response(
+                302, headers={"location": "https://hop1.example/step1"}
+            )
+        if host == "hop1.example":
+            return httpx.Response(
+                302, headers={"location": "https://hop2.example/final"}
+            )
+        assert host == "hop2.example"
+        return _registration_response(12)
+
+    mapping = {
+        "rdap.org": [PUBLIC_IP],
+        "hop1.example": [PUBLIC_IP_2],
+        "hop2.example": [PUBLIC_IP_3],
+    }
+    age = get_domain_age_days(
+        "example.xyz",
+        transport=httpx.MockTransport(handler),
+        resolver=_resolver(mapping, calls),
+    )
+    assert age is not None and 11 <= age <= 13
+    assert calls == ["rdap.org", "hop1.example", "hop2.example"]
+    assert seen == [
+        (f"https://{PUBLIC_IP}/domain/example.xyz", "rdap.org", "rdap.org"),
+        (f"https://{PUBLIC_IP_2}/step1", "hop1.example", "hop1.example"),
+        (f"https://{PUBLIC_IP_3}/final", "hop2.example", "hop2.example"),
+    ]
+
+
+def test_rdap_redirect_chain_to_private_is_blocked_at_that_hop():
+    calls: list[str] = []
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.headers.get("host") or "")
+        if len(requests) == 1:
+            return httpx.Response(
+                302, headers={"location": "https://public.example/step"}
+            )
+        if len(requests) == 2:
+            return httpx.Response(
+                302, headers={"location": "https://127.0.0.1/final"}
+            )
+        raise AssertionError("must not follow redirect to private IP")
+
+    mapping = {"rdap.org": [PUBLIC_IP], "public.example": [PUBLIC_IP_2]}
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=_resolver(mapping, calls),
+        )
+        is None
+    )
+    assert requests == ["rdap.org", "public.example"]
+    assert calls == ["rdap.org", "public.example"]
+
+
+def test_rdap_redirect_chain_to_private_hostname_is_blocked_at_that_hop():
+    calls: list[str] = []
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.headers.get("host") or "")
+        if len(requests) == 1:
+            return httpx.Response(
+                302, headers={"location": "https://public.example/step"}
+            )
+        if len(requests) == 2:
+            return httpx.Response(
+                302, headers={"location": "https://internal.example/final"}
+            )
+        raise AssertionError("must not follow redirect to internal hostname")
+
+    mapping = {
+        "rdap.org": [PUBLIC_IP],
+        "public.example": [PUBLIC_IP_2],
+        "internal.example": ["10.0.0.1"],
+    }
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=_resolver(mapping, calls),
+        )
+        is None
+    )
+    assert requests == ["rdap.org", "public.example"]
+    assert calls == ["rdap.org", "public.example", "internal.example"]
+
+
+def test_rdap_more_than_two_redirects_returns_none_without_following_third():
+    calls: list[str] = []
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return httpx.Response(
+            302, headers={"location": "https://rdap.org/domain/example.xyz"}
+        )
+
+    assert (
+        get_domain_age_days(
+            "example.xyz",
+            transport=httpx.MockTransport(handler),
+            resolver=_resolver({"rdap.org": [PUBLIC_IP]}, calls),
+        )
+        is None
+    )
+    # Initial request + at most two followed redirects.
+    assert len(requests) == 3
+    assert calls == ["rdap.org", "rdap.org", "rdap.org"]
+
+
+def test_rdap_dns_rebinding_second_answer_never_used():
+    calls: list[str] = []
+    seen_hosts: list[str] = []
+    answers = [[PUBLIC_IP], ["127.0.0.1"]]
+
+    def resolver(host: str) -> list[str]:
+        calls.append(host)
+        return answers.pop(0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        return _registration_response(12)
+
+    age = get_domain_age_days(
+        "example.xyz",
+        transport=httpx.MockTransport(handler),
+        resolver=resolver,
+    )
+    assert age is not None and 11 <= age <= 13
+    assert calls == ["rdap.org"]
+    assert seen_hosts == [PUBLIC_IP]
+
+
+def test_rdap_failover_tries_next_validated_ip_without_reresolving():
+    calls: list[str] = []
+    seen_hosts: list[str] = []
+
+    def resolver(host: str) -> list[str]:
+        calls.append(host)
+        return [PUBLIC_IP, PUBLIC_IP_2]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == PUBLIC_IP:
+            raise httpx.ConnectError("first IP down", request=request)
+        return _registration_response(12)
+
+    age = get_domain_age_days(
+        "example.xyz",
+        transport=httpx.MockTransport(handler),
+        resolver=resolver,
+    )
+    assert age is not None and 11 <= age <= 13
+    assert calls == ["rdap.org"]
+    assert seen_hosts == [PUBLIC_IP, PUBLIC_IP_2]
+
 
 # --- Cache ---
 
