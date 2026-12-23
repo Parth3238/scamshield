@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import re
+from pathlib import Path
 
 import pytest
 import qrcode
@@ -174,3 +176,22 @@ def test_db_row_masks_upi_id(test_db):
         assert "sb***@ybl" in row.raw_input
     finally:
         db.close()
+
+
+def test_app_never_uses_pillow_imagemath():
+    """CVE-2026-137940 is only reachable through PIL.ImageMath.
+
+    The temporary pip-audit exception for Pillow 13.0.0 assumes the app does
+    not evaluate ImageMath division/modulo on untrusted images. Fail if future
+    runtime code starts importing or calling that vulnerable API.
+    """
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    forbidden = re.compile(
+        r"\bImageMath\b|\blambda_eval\b|\bunsafe_eval\b|_imagingmath"
+    )
+    offenders = [
+        path.relative_to(app_dir).as_posix()
+        for path in app_dir.rglob("*.py")
+        if forbidden.search(path.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []

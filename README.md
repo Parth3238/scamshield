@@ -40,7 +40,7 @@ certification of anything.
 | QR / images| OpenCV (`opencv-python-headless`), Pillow, NumPy | 5 MB file cap, 25 MP pixel cap, metadata stripped |
 | RDAP       | httpx to `rdap.org` | 3 s timeout, 200 KB cap, ≤2 https-only redirects |
 | Tests      | pytest (backend, 279 tests), Vitest + Testing Library (frontend) | No real internet in tests |
-| Scanners   | pip-audit, bandit (dev) | Both clean |
+| Scanners   | pip-audit, npm audit, bandit (dev) | CI fails on new advisories; time-boxed exceptions are documented in `.github/workflows/ci.yml` |
 
 ## How it works
 
@@ -72,7 +72,7 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 $env:SECRET_KEY = "a-random-string-at-least-32-characters-long"
 .venv\Scripts\python.exe -m alembic upgrade head
 .venv\Scripts\python.exe scripts\reindex_knowledge.py --curated-only
-.venv\Scripts\python.exe -m uvicorn app.main:app --reload --env-file .env
+.venv\Scripts\python.exe -m uvicorn app.main:app --reload --no-proxy-headers --env-file .env
 ```
 Shortcuts live in `backend/scripts/`: `setup_dev.ps1`, `run_backend.ps1`, `test.ps1`, `migrate.ps1`.
 

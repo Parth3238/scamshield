@@ -7,6 +7,9 @@ httpx==0.28.1
 groq==1.7.0
 python-dotenv==1.2.2
 python-multipart==0.0.32
+# QR image decoding (app/services/qr_decoder.py) uses Pillow directly.
+# 13.0.0 is the latest PyPI release; CI carries a time-boxed pip-audit
+# exception for CVE-2026-137940 until a fixed release is available.
 Pillow==13.0.0
 numpy==2.5.4
 opencv-python-headless==5.0.0.93

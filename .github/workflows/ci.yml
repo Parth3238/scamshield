@@ -205,15 +205,23 @@ jobs:
         if: steps.pip_audit.outcome == 'failure'
         run: |
           echo "pip-audit found vulnerable packages. The full report is printed above; nothing is hidden."
-          # Allowlist of known-unfixable advisories, as a regex of advisory
-          # IDs matching the pip-audit log (e.g. "PYSEC-0000-0001|GHSA-...").
+          # Allowlist of known-unfixable advisories, as a regex matching the
+          # exact package, pinned version and advisory ID in the pip-audit log.
           #
-          # Empty today, so ANY failure fails CI. If a real known-unfixable
-          # issue appears (upstream has no fixed release), add its exact ID
-          # here ONLY with a comment linking the upstream issue, like:
-          #   KNOWN_UNFIXABLE_REGEXP="PYSEC-0000-0000"  # no fix yet, see <link>
-          # Then a failure matching that ID exits 0 and the job continues.
-          KNOWN_UNFIXABLE_REGEXP=""
+          # Normally empty: ANY failure fails CI. Only add an entry when
+          # upstream has no fixed release on PyPI AND the vulnerable API is
+          # unreachable in this app. Entries must include the upstream fix
+          # link, a review date, and a guard test for the unreachable API.
+          #
+          # Temporary exception (review by 2027-01-31 or when Pillow 13.1.0+
+          # is released, whichever is first): Pillow 13.0.0 is required for
+          # runtime QR decoding (app/services/qr_decoder.py), and 13.0.0 is
+          # the latest PyPI release. CVE-2026-137940 /
+          # GHSA-rr9w-vmjp-9cg9 requires PIL.ImageMath division/modulo by -1,
+          # which app/ never calls (guarded by tests/test_qr_scan.py).
+          # Upstream fix: https://github.com/python-pillow/Pillow/pull/10641
+          # (merged commit f1d7ae1, targeted at 13.1.0; not yet on PyPI).
+          KNOWN_UNFIXABLE_REGEXP="(^|[[:space:]])pillow[[:space:]]+13[.]0[.]0[[:space:]]+CVE-2026-137940([[:space:]]|$)"
           if [ -z "$KNOWN_UNFIXABLE_REGEXP" ]; then
             echo "No known-unfixable advisory is allowlisted, so this failure fails CI."
             exit 1
@@ -224,6 +232,16 @@ jobs:
           fi
           echo "This failure is NOT on the known-unfixable allowlist, so it fails CI."
           exit 1
+
+      - name: Check temporary pip-audit exception expiry
+        run: |
+          # Time-box the allowlisted Pillow exception: after this date CI
+          # fails until the exception is reviewed and removed or renewed.
+          REVIEW_BY="2027-01-31"
+          if [[ "$(date -u +%F)" > "$REVIEW_BY" ]]; then
+            echo "::error::The temporary pip-audit exception for pillow/CVE-2026-137940 expired on ${REVIEW_BY}. Upgrade Pillow to a fixed release and remove the allowlist entry, or document a renewed exception."
+            exit 1
+          fi
 
       # Pinned full tag: actions/setup-node v7.1.0
       - uses: actions/setup-node@v7.1.0
