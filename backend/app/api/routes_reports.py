@@ -35,7 +35,7 @@ from app.schemas.reports import (
     ReportCreatedOut,
     ReviewOut,
 )
-from app.services.redact import redact_pii
+from app.services.redact import redact_for_storage
 from app.services.reports import (
     InvalidTargetError,
     find_or_create_campaign,
@@ -158,7 +158,7 @@ def submit_report(
         user_id=caller.id if caller is not None else None,
         campaign_id=None,
         scam_type=req.scam_type,
-        content=redact_pii(req.content),
+        content=redact_for_storage(req.content),
         reported_value_type=target_type,
         reported_value=target_value,
         reporter_key=reporter_key,
@@ -249,7 +249,7 @@ def list_reports(
         AdminReportOut(
             id=r.id,
             scam_type=r.scam_type,
-            content=r.content,
+            content=redact_for_storage(r.content),
             reported_value_type=r.reported_value_type,
             reported_value=r.reported_value,
             status=r.status,

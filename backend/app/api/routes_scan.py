@@ -30,7 +30,11 @@ from app.services.qr_decoder import (
     QRNotFoundError,
     decode_qr,
 )
-from app.services.redact import redact_pii
+from app.services.redact import (
+    redact_for_storage,
+    redact_pii,
+    sanitize_url_for_storage,
+)
 from app.services.reports import is_official_domain
 from app.services.safe_fetch import FetchResult, safe_fetch
 from app.services.scoring import calculate_score
@@ -123,6 +127,18 @@ def _input_hash(raw: str) -> str:
     return hashlib.sha256(raw.strip().lower().encode("utf-8")).hexdigest()
 
 
+def _sanitize_redirect_chain(chain: list[str] | None) -> list[str]:
+    """Drop credentials, query strings and fragments from every redirect hop."""
+    cleaned: list[str] = []
+    for link in chain or []:
+        if not isinstance(link, str):
+            continue
+        safe = sanitize_url_for_storage(link)
+        if safe:
+            cleaned.append(safe)
+    return cleaned
+
+
 @router.post("/api/scan", response_model=ScanResponse)
 async def scan(
     req: ScanRequest,
@@ -167,7 +183,7 @@ async def scan(
         if urls:
             notes.append(MESSAGE_LINKS_NOTE)
         scored = calculate_score(findings)
-        storage_text = redact_pii(original)
+        storage_text = redact_for_storage(original)
         hash_source = storage_text
     elif req.type == "upi":
         original = req.input or ""
@@ -223,9 +239,10 @@ async def scan(
             notes.append(age_note)
 
         scored = calculate_score(findings)
-        storage_text = req.input
-        hash_source = req.input
+        storage_text = sanitize_url_for_storage(req.input)
+        hash_source = storage_text
 
+    redirect_chain = _sanitize_redirect_chain(redirect_chain)
     scan_id = str(uuid4())
     try:
         row = Scan(
@@ -349,15 +366,16 @@ async def scan_qr(
             notes.append(FETCH_NOTE)
             findings = first_findings
             redirect_chain = [url]
-        storage_text = text
-        hash_source = text
+        storage_text = sanitize_url_for_storage(text)
+        hash_source = storage_text
     else:
         findings = analyze_message(text)
         notes = []
         redirect_chain = []
-        storage_text = redact_pii(text)
+        storage_text = redact_for_storage(text)
         hash_source = storage_text
 
+    redirect_chain = _sanitize_redirect_chain(redirect_chain)
     scored = calculate_score(findings)
 
     scan_id = str(uuid4())
@@ -481,6 +499,6 @@ def get_scan(
             )
             for f in ordered
         ],
-        redirect_chain=list(scan.redirect_chain or []),
+        redirect_chain=_sanitize_redirect_chain(scan.redirect_chain),
         notes=list(scan.notes or []),
     )

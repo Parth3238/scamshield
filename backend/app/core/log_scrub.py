@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 
+from app.services.redact import strip_sensitive_url_parts
+
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # API keys: ss_live_<token> (full value, not just the prefix).
     (re.compile(r"ss_live_[A-Za-z0-9_\-~+/=]+"), "ss_live_[REDACTED]"),
@@ -20,6 +22,13 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Cookie values (session, JWT).
     (re.compile(r"(?i)\b(cookie\s*:\s*)([^\s;]+)"), r"\1[REDACTED]"),
     (re.compile(r"(?i)\b(access_token\s*=\s*)([^;\s]+)"), r"\1[REDACTED]"),
+    # Non-URL key=value assignments for common secret parameter names.
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|apikey|token|secret|session(?:_id)?|auth(?:orization)?)\s*=\s*[^&\s;'\"]+"
+        ),
+        r"\1=[REDACTED]",
+    ),
     # OTP-like standalone numbers (4-8 digits).
     (re.compile(r"(?<![\w.])\d{4,8}(?![\w.])"), "[REDACTED]"),
     # Full UPI IDs (name@handle): mask the name part.
@@ -30,6 +39,8 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 def scrub_for_log(value: object) -> str:
     """Return a log-safe string with secrets replaced by [REDACTED]."""
     text = value if isinstance(value, str) else str(value)
+    # Drop URL userinfo, query strings and fragments before pattern scrubbing.
+    text = strip_sensitive_url_parts(text)
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text

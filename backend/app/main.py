@@ -19,6 +19,7 @@ from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_reports import router as reports_router
 from app.api.routes_scan import router as scan_router
 from app.core.database import engine
+from app.core.log_scrub import scrub_for_log
 from app.core.middleware import (
     REQUEST_ID_SCOPE_KEY,
     BodyLimitMiddleware,
@@ -108,12 +109,12 @@ def create_app(environment: str | None = None) -> FastAPI:
         error_id = uuid.uuid4().hex[:12]
         request_id = request.scope.get(REQUEST_ID_SCOPE_KEY, "-")
         error_logger.exception(
-            "unhandled error id=%s request_id=%s %s %s: %r",
+            "unhandled error id=%s request_id=%s %s %s: %s",
             error_id,
             request_id,
             request.method,
             request.url.path,
-            exc,
+            scrub_for_log(repr(exc)),
         )
         return JSONResponse(
             status_code=500,
