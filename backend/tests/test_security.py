@@ -55,11 +55,51 @@ def test_preflight_unknown_origin_has_no_cors(monkeypatch):
     assert "Access-Control-Allow-Origin" not in r.headers
 
 
+def _assert_413_headers(r, origin: str | None = None):
+    assert r.headers["X-Request-ID"]
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert r.headers["Referrer-Policy"] == "no-referrer"
+    assert r.headers["Permissions-Policy"] == "camera=(), microphone=(), geolocation=()"
+    assert r.headers["Cache-Control"] == "no-store"
+    if origin is not None:
+        assert r.headers["Access-Control-Allow-Origin"] == origin
+        assert r.headers["Vary"] == "Origin"
+        assert r.headers["Access-Control-Allow-Credentials"] == "true"
+
+
 def test_json_body_over_20kb_rejected():
     big = {"type": "message", "input": "x" * 21000}
     r = client.post("/api/scan", json=big)
     assert r.status_code == 413
     assert r.json() == {"detail": "Request body too large"}
+    _assert_413_headers(r)
+
+
+def test_json_body_over_20kb_rejected_with_cors_and_security_headers(monkeypatch):
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://app.example")
+    big = {"type": "message", "input": "x" * 21000}
+    r = client.post(
+        "/api/scan",
+        json=big,
+        headers={"Origin": "https://app.example"},
+    )
+    assert r.status_code == 413
+    assert r.json() == {"detail": "Request body too large"}
+    _assert_413_headers(r, origin="https://app.example")
+
+
+def test_oversized_file_upload_rejected_with_headers(monkeypatch):
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://app.example")
+    blob = b"x" * (6 * 1024 * 1024 + 100)
+    r = client.post(
+        "/api/scan/qr",
+        files={"file": ("big.png", blob, "image/png")},
+        headers={"Origin": "https://app.example"},
+    )
+    assert r.status_code == 413
+    assert r.json() == {"detail": "Request body too large"}
+    _assert_413_headers(r, origin="https://app.example")
 
 
 def test_body_over_6mb_rejected():
@@ -67,6 +107,19 @@ def test_body_over_6mb_rejected():
         "/api/scan", content=b"x" * (6 * 1024 * 1024 + 100), headers={"Content-Type": "text/plain"}
     )
     assert r.status_code == 413
+    assert r.json() == {"detail": "Request body too large"}
+    _assert_413_headers(r)
+
+
+def test_413_on_non_api_path_still_gets_security_headers_and_no_store():
+    r = client.post(
+        "/health",
+        content=b"x" * (6 * 1024 * 1024 + 100),
+        headers={"Content-Type": "text/plain"},
+    )
+    assert r.status_code == 413
+    assert r.json() == {"detail": "Request body too large"}
+    _assert_413_headers(r)
 
 
 def test_qr_upload_exempt_from_20kb_json_rule():

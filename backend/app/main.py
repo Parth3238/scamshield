@@ -126,13 +126,16 @@ def create_app(environment: str | None = None) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    # Added first = innermost, so the shared middleware below still adds
-    # request IDs, security headers and CORS headers to login 429 responses.
+    # Starlette inserts each newly added middleware at the outside of the
+    # existing stack: the last added wraps everything added before it.
+    # LoginThrottle stays innermost so shared headers are added to its 429s.
+    # Final order (outermost first):
+    # RequestID -> SecurityHeaders -> Cors -> BodyLimit -> LoginThrottle -> app
     application.add_middleware(LoginThrottleMiddleware)
-    application.add_middleware(RequestIDMiddleware)
-    application.add_middleware(SecurityHeadersMiddleware)
-    application.add_middleware(CorsMiddleware)
     application.add_middleware(BodyLimitMiddleware)
+    application.add_middleware(CorsMiddleware)
+    application.add_middleware(SecurityHeadersMiddleware)
+    application.add_middleware(RequestIDMiddleware)
     return application
 
 

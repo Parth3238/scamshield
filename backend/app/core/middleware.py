@@ -1,6 +1,7 @@
 """HTTP middleware: request IDs + JSON logs, security headers, CORS, limits.
 
-Order when added in app/main.py (first added = outermost):
+Final order in app/main.py (outermost first; Starlette inserts each newly
+added middleware outside the previous ones):
 RequestID -> SecurityHeaders -> CORS -> BodyLimit -> app.
 """
 
@@ -102,7 +103,7 @@ class SecurityHeadersMiddleware:
                 headers["Permissions-Policy"] = (
                     "camera=(), microphone=(), geolocation=()"
                 )
-                if is_api:
+                if is_api or message.get("status") == 413:
                     headers["Cache-Control"] = "no-store"
             await send(message)
 
