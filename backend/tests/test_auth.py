@@ -78,6 +78,43 @@ def _login_as(client, email, password="longpassword1"):
     return r.json()
 
 
+def _cookie_attributes(response) -> set[str]:
+    header = response.headers.get("set-cookie", "")
+    assert "access_token=" in header
+    return {
+        part.strip().lower()
+        for part in header.split(";")[1:]
+        if part.strip()
+    }
+
+
+def test_development_http_login_cookie_is_not_secure_and_auth_works(test_db):
+    client = TestClient(app, base_url="http://testserver")
+    assert _register(client, "local-http@example.com").status_code == 200
+    response = _login(client, "local-http@example.com")
+    assert response.status_code == 200, response.text
+    attributes = _cookie_attributes(response)
+    assert "secure" not in attributes
+    assert "httponly" in attributes
+    assert "samesite=lax" in attributes
+    assert client.get("/api/auth/me").status_code == 200
+
+
+def test_production_login_cookie_is_secure(test_db, monkeypatch):
+    from app.api import routes_auth
+
+    monkeypatch.setattr(routes_auth, "COOKIE_SECURE", True)
+    client = TestClient(app, base_url="https://testserver")
+    assert _register(client, "prod-secure@example.com").status_code == 200
+    response = _login(client, "prod-secure@example.com")
+    assert response.status_code == 200, response.text
+    attributes = _cookie_attributes(response)
+    assert "secure" in attributes
+    assert "httponly" in attributes
+    assert "samesite=lax" in attributes
+    assert client.get("/api/auth/me").status_code == 200
+
+
 def test_register_then_login_then_me(test_db):
     client = TestClient(app)
     assert client.get("/api/auth/me").status_code == 401

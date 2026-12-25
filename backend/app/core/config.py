@@ -1,7 +1,9 @@
 """Application settings from environment variables.
 
 SECRET_KEY is required and must be at least 32 characters long; the app
-refuses to start otherwise. The secret value is never printed or logged.
+refuses to start otherwise. Production also requires COOKIE_SECURE=true so
+the login cookie is only sent over HTTPS. The secret value is never printed
+or logged.
 """
 
 from __future__ import annotations
@@ -42,12 +44,12 @@ def _get_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "")
     if not raw.strip():
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on")
-
-
-SECRET_KEY = _get_secret_key()
-ACCESS_TOKEN_MINUTES = _get_int("ACCESS_TOKEN_MINUTES", 60)
-COOKIE_SECURE = _get_bool("COOKIE_SECURE", False)
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise RuntimeError(f"{name} must be true or false, got {raw!r}.")
 
 
 def _get_environment() -> str:
@@ -60,7 +62,22 @@ def _get_environment() -> str:
     return value
 
 
+def _get_cookie_secure(environment: str) -> bool:
+    secure = _get_bool("COOKIE_SECURE", False)
+    if environment == "production" and not secure:
+        raise RuntimeError(
+            "COOKIE_SECURE must be true when ENVIRONMENT=production. "
+            "Serve ScamShield behind HTTPS/TLS termination and set "
+            "COOKIE_SECURE=true so the login cookie is only sent over "
+            "HTTPS. Refusing to start with insecure production cookies."
+        )
+    return secure
+
+
+SECRET_KEY = _get_secret_key()
+ACCESS_TOKEN_MINUTES = _get_int("ACCESS_TOKEN_MINUTES", 60)
 ENVIRONMENT = _get_environment()
+COOKIE_SECURE = _get_cookie_secure(ENVIRONMENT)
 
 
 def get_allowed_origins() -> list[str]:
