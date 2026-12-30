@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
@@ -16,8 +17,12 @@ from app.core.database import get_db
 from app.core.rate_limit import build_limiter
 from app.core.security import (
     DUMMY_HASH,
+    TokenRevocationUnavailable,
     create_access_token,
+    decode_access_token_claims,
     hash_password,
+    is_access_token_revoked,
+    revoke_access_token,
     verify_password,
 )
 from app.models.db_models import User
@@ -164,6 +169,20 @@ def login(
     if not ok or user is None:
         raise HTTPException(status_code=401, detail=LOGIN_FAILED_MSG)
     token = create_access_token(user.id)
+    try:
+        already_revoked = is_access_token_revoked(token)
+    except TokenRevocationUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication temporarily unavailable",
+            headers={"Retry-After": "1"},
+        ) from exc
+    if already_revoked:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication temporarily unavailable",
+            headers={"Retry-After": "1"},
+        )
     response.set_cookie(
         COOKIE_NAME,
         token,
@@ -177,7 +196,22 @@ def login(
 
 
 @router.post("/api/auth/logout", response_model=MessageOut)
-def logout(response: Response):
+def logout(request: Request, response: Response):
+    token = request.cookies.get(COOKIE_NAME)
+    if token:
+        try:
+            _, expires_at = decode_access_token_claims(token)
+        except jwt.PyJWTError:
+            pass
+        else:
+            try:
+                revoke_access_token(token, expires_at)
+            except TokenRevocationUnavailable as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Authentication temporarily unavailable",
+                    headers={"Retry-After": "1"},
+                ) from exc
     response.delete_cookie(COOKIE_NAME, path="/")
     return MessageOut(message="Logged out")
 

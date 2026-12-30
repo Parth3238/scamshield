@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import datetime
+
+import fakeredis
+import jwt
 import pytest
+import redis
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
@@ -16,9 +21,15 @@ from app.api.routes_auth import (
     register_limiter,
 )
 from app.api.routes_scan import get_fetch_function
+from app.core.config import SECRET_KEY
 from app.core.database import get_db
 from app.core.rate_limit import RateLimiter
-from app.core.security import create_access_token, hash_password
+from app.core.security import (
+    TokenRevocationStore,
+    TokenRevocationUnavailable,
+    create_access_token,
+    hash_password,
+)
 from app.main import app
 from app.models.db_models import User
 
@@ -308,10 +319,164 @@ def test_logout_clears_cookie(test_db):
     client = TestClient(app)
     _register(client, "bye@example.com")
     _login_as(client, "bye@example.com")
+    token = client.cookies["access_token"]
     assert client.get("/api/auth/me").status_code == 200
     r = client.post("/api/auth/logout")
     assert r.status_code == 200
+    assert "max-age=0" in r.headers["set-cookie"].lower()
     assert client.get("/api/auth/me").status_code == 401
+    replay = TestClient(app)
+    replay.cookies.set("access_token", token)
+    assert replay.get("/api/auth/me").status_code == 401
+
+
+def test_logout_is_idempotent_for_an_already_revoked_token(test_db):
+    client = TestClient(app)
+    _register(client, "repeat-logout@example.com")
+    _login_as(client, "repeat-logout@example.com")
+    token = client.cookies["access_token"]
+    assert client.post("/api/auth/logout").status_code == 200
+
+    replay = TestClient(app)
+    replay.cookies.set("access_token", token)
+    response = replay.post("/api/auth/logout")
+    assert response.status_code == 200
+    assert "max-age=0" in response.headers["set-cookie"].lower()
+    assert replay.get("/api/auth/me").status_code == 401
+
+
+def test_logout_with_missing_or_malformed_token_is_safe(test_db):
+    client = TestClient(app)
+    missing = client.post("/api/auth/logout")
+    assert missing.status_code == 200
+
+    client.cookies.set("access_token", "not-a-jwt")
+    malformed = client.post("/api/auth/logout")
+    assert malformed.status_code == 200
+    assert "max-age=0" in malformed.headers["set-cookie"].lower()
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_logout_with_expired_token_is_safe(test_db):
+    client = TestClient(app)
+    client.cookies.set("access_token", create_access_token("expired-user", minutes=-1))
+
+    response = client.post("/api/auth/logout")
+
+    assert response.status_code == 200
+    assert "max-age=0" in response.headers["set-cookie"].lower()
+
+
+def test_legacy_token_without_jti_can_be_revoked(test_db):
+    client = TestClient(app)
+    _register(client, "legacy-token@example.com")
+    body = _login_as(client, "legacy-token@example.com")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    legacy_token = jwt.encode(
+        {
+            "sub": body["id"],
+            "iat": int(now.timestamp()),
+            "exp": int((now + datetime.timedelta(minutes=5)).timestamp()),
+        },
+        SECRET_KEY,
+        algorithm="HS256",
+    )
+    client.cookies.set("access_token", legacy_token)
+    assert client.get("/api/auth/me").status_code == 200
+
+    assert client.post("/api/auth/logout").status_code == 200
+    replay = TestClient(app)
+    replay.cookies.set("access_token", legacy_token)
+    assert replay.get("/api/auth/me").status_code == 401
+
+
+def test_revocation_store_hashes_tokens_and_sets_redis_expiry():
+    now = 1_000.0
+    client = fakeredis.FakeStrictRedis(decode_responses=True)
+    store = TokenRevocationStore(client=client, clock=lambda: now)
+    token = "signed.jwt.value"
+
+    store.revoke(token, expires_at=1_060.0)
+
+    keys = client.keys("*")
+    assert keys == [TokenRevocationStore._redis_key(token)]
+    assert token not in keys[0]
+    assert client.get(keys[0]) == "1"
+    assert 0 < client.pttl(keys[0]) <= 60_000
+    assert store.is_revoked(token)
+
+
+def test_memory_revocation_expires_with_token():
+    now = [1_000.0]
+    store = TokenRevocationStore(clock=lambda: now[0])
+    store.revoke("signed.jwt.value", expires_at=1_060.0)
+    assert store.is_revoked("signed.jwt.value")
+
+    now[0] = 1_060.0
+    assert not store.is_revoked("signed.jwt.value")
+
+
+def test_revocation_store_fails_closed_when_redis_is_unavailable():
+    class BrokenRedis:
+        def exists(self, *_args, **_kwargs):
+            raise redis.exceptions.ConnectionError("redis is down")
+
+        def set(self, *_args, **_kwargs):
+            raise redis.exceptions.ConnectionError("redis is down")
+
+    store = TokenRevocationStore(client=BrokenRedis())
+    with pytest.raises(TokenRevocationUnavailable):
+        store.is_revoked("signed.jwt.value")
+    with pytest.raises(TokenRevocationUnavailable):
+        store.revoke("signed.jwt.value", expires_at=4_000_000_000)
+
+
+def test_production_revocation_requires_redis(monkeypatch):
+    from app.core import security
+
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr(security, "ENVIRONMENT", "production")
+
+    with pytest.raises(TokenRevocationUnavailable):
+        security.is_access_token_revoked("signed.jwt.value")
+
+
+def test_authenticated_api_fails_closed_when_revocation_store_is_unavailable(
+    test_db, monkeypatch
+):
+    from app.api import deps
+
+    client = TestClient(app)
+    _register(client, "revocation-check-unavailable@example.com")
+    _login_as(client, "revocation-check-unavailable@example.com")
+
+    def unavailable(_token):
+        raise TokenRevocationUnavailable("unavailable")
+
+    monkeypatch.setattr(deps, "is_access_token_revoked", unavailable)
+    response = client.get("/api/auth/me")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Authentication temporarily unavailable"}
+
+
+def test_logout_does_not_claim_success_when_revocation_storage_is_unavailable(
+    test_db, monkeypatch
+):
+    from app.api import routes_auth
+
+    client = TestClient(app)
+    _register(client, "revocation-write-unavailable@example.com")
+    _login_as(client, "revocation-write-unavailable@example.com")
+    token = client.cookies["access_token"]
+
+    def unavailable(_token, _expires_at):
+        raise TokenRevocationUnavailable("unavailable")
+
+    monkeypatch.setattr(routes_auth, "revoke_access_token", unavailable)
+    response = client.post("/api/auth/logout")
+    assert response.status_code == 503
+    assert "max-age=0" not in response.headers.get("set-cookie", "").lower()
+    assert client.cookies["access_token"] == token
 
 
 def test_sixth_failed_login_gives_429(test_db):

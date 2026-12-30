@@ -7,7 +7,11 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import decode_access_token
+from app.core.security import (
+    TokenRevocationUnavailable,
+    decode_access_token_claims,
+    is_access_token_revoked,
+)
 from app.models.db_models import User
 
 COOKIE_NAME = "access_token"
@@ -18,11 +22,18 @@ def _user_from_cookie(request: Request, db: Session) -> User | None:
     if not token:
         return None
     try:
-        user_id = decode_access_token(token)
+        user_id, _ = decode_access_token_claims(token)
     except jwt.PyJWTError:
         return None
-    except Exception:
-        return None
+    try:
+        if is_access_token_revoked(token):
+            return None
+    except TokenRevocationUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication temporarily unavailable",
+            headers={"Retry-After": "1"},
+        ) from exc
     user = db.get(User, user_id)
     if user is None or not user.is_active:
         return None
