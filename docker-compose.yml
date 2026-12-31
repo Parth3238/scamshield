@@ -45,6 +45,8 @@ services:
       RUN_KNOWLEDGE_REINDEX: ${RUN_KNOWLEDGE_REINDEX:-true}
       ENVIRONMENT: production
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUSTED_PROXY_HOSTS: "${TRUSTED_PROXY_HOSTS:-frontend}"
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-}"
     volumes: [] # no bind mounts: code comes from the image
     networks:
       - appnet
